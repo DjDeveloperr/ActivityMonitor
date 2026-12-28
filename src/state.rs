@@ -215,6 +215,7 @@ pub struct ActivityApp {
 
     pub toast: Option<Toast>,
     pub dirty: bool,
+    pub window_visible: bool,
 
     // Hyprland libglass multi-region bridges (top toolbar + bottom telemetry dock)
     pub glass_top: LibGlassBridge,
@@ -282,6 +283,7 @@ impl ActivityApp {
             confirm_quit: None,
             toast: None,
             dirty: true,
+            window_visible: true,
             glass_top: LibGlassBridge::open(1),
             glass_bottom: LibGlassBridge::open(2),
             collector: Arc::new(Mutex::new(TelemetryCollector::new())),
@@ -702,7 +704,7 @@ impl ActivityApp {
             changed = true;
         }
 
-        if !self.mock {
+        if !self.mock && self.window_visible {
             let now = Instant::now();
             if now >= self.next_sample_at && !self.sample_in_flight {
                 self.request_sample_now();
@@ -718,8 +720,8 @@ impl ActivityApp {
             if Instant::now() >= t.expires_at {
                 self.toast = None;
                 changed = true;
-            } else {
-                tx.wake_after(Duration::from_millis(200));
+            } else if self.window_visible {
+                tx.wake_after(cupertino_kit::toast_wait(t.expires_at));
             }
         }
 
@@ -729,5 +731,17 @@ impl ActivityApp {
         }
 
         changed
+    }
+
+    pub fn set_visible(&mut self, visible: bool, tx: &mut Tx) {
+        if self.window_visible == visible {
+            return;
+        }
+        self.window_visible = visible;
+        if visible {
+            self.next_sample_at = Instant::now();
+            self.dirty = true;
+            tx.wake_after(Duration::from_millis(16));
+        }
     }
 }

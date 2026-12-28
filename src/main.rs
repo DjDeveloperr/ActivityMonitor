@@ -7,7 +7,7 @@ mod ui;
 
 use std::time::Duration;
 
-use cupertino_kit::{Appearance, theme};
+use cupertino_kit::{Appearance, CupertinoAppExt, theme};
 use rune::{App, AppSpec, Key, KeyEvent, Titlebar, Tx, WindowPlacement};
 
 use state::{ActivityApp, Page, PerfDevice, SavedPrefs, Tab};
@@ -78,10 +78,12 @@ fn main() {
     };
 
     let mut app = App::new(spec)
+        .cupertino_low_power()
         .transparent(true)
         .titlebar(Titlebar::new(ui::toolbar::TOOLBAR_H).controls(true))
         .color_scheme(initial_scheme)
-        .on_placement(on_placement);
+        .on_placement(on_placement)
+        .on_visibility(on_visibility);
 
     if let Some(p) = placement {
         app = app.window_placement(p);
@@ -150,6 +152,10 @@ fn poll(s: &mut ActivityApp, _t: f64, tx: &mut Tx) -> bool {
         tx.set_color_scheme(s.prefs.appearance.to_color_scheme());
     }
     changed
+}
+
+fn on_visibility(s: &mut ActivityApp, visible: bool, tx: &mut Tx) {
+    s.set_visible(visible, tx);
 }
 
 fn on_placement(s: &mut ActivityApp, p: WindowPlacement, tx: &mut Tx) -> bool {
