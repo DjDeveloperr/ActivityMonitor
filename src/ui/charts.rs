@@ -122,39 +122,42 @@ pub fn stacked_area_chart(
         let usable_w = (w - pad_right).max(1.0);
         let usable_h = (h - pad_top - pad_bot).max(1.0);
 
-        let mut sys_pts = Vec::with_capacity(n);
-        let mut total_pts = Vec::with_capacity(n);
+        let mut sys_raw = Vec::with_capacity(n);
+        let mut total_raw = Vec::with_capacity(n);
         for i in 0..n {
             let x = (i as f32 / (n - 1) as f32) * usable_w;
             let b = (b_vals[i] / scale).clamp(0.0, 1.0);
             let sum = ((b_vals[i] + t_vals[i]) / scale).clamp(0.0, 1.0);
-            sys_pts.push([x, h - pad_bot - b * usable_h]);
-            total_pts.push([x, h - pad_bot - sum * usable_h]);
+            sys_raw.push([x, h - pad_bot - b * usable_h]);
+            total_raw.push([x, h - pad_bot - sum * usable_h]);
         }
+
+        let sys_pts = smooth_curve(&sys_raw, pad_top, h - pad_bot, 3);
+        let total_pts = smooth_curve(&total_raw, pad_top, h - pad_bot, 3);
 
         shape = fill_band_smooth(
             shape,
             &total_pts,
             &sys_pts,
             top_color,
-            if t.dark { 0.24 } else { 0.20 },
-            0.02,
-            24,
+            if t.dark { 0.24 } else { 0.19 },
+            0.015,
+            20,
         );
         shape = fill_area_smooth(
             shape,
             &sys_pts,
             h - pad_bot,
             bottom_color,
-            if t.dark { 0.28 } else { 0.22 },
-            0.03,
-            20,
+            if t.dark { 0.28 } else { 0.21 },
+            0.025,
+            18,
         );
 
         let last_top = *total_pts.last().unwrap();
         let last_sys = *sys_pts.last().unwrap();
-        shape = shape.stroke(total_pts, 1.75, top_color);
-        shape = shape.stroke(sys_pts, 1.4, bottom_color);
+        shape = shape.stroke(total_pts, 1.85, top_color);
+        shape = shape.stroke(sys_pts, 1.45, bottom_color);
         shape = draw_endpoint_dot(shape, last_top, top_color);
         shape = draw_endpoint_dot(shape, last_sys, bottom_color);
         shape
@@ -183,12 +186,13 @@ pub fn pressure_area_chart(series: &VecDeque<f32>, max_val: f32, color: Color, t
         let usable_w = (w - pad_right).max(1.0);
         let usable_h = (h - pad_top - pad_bot).max(1.0);
 
-        let mut pts = Vec::with_capacity(n);
+        let mut raw = Vec::with_capacity(n);
         for (i, &v) in vals.iter().enumerate() {
             let x = (i as f32 / (n - 1) as f32) * usable_w;
             let norm = (v / scale).clamp(0.0, 1.0);
-            pts.push([x, h - pad_bot - norm * usable_h]);
+            raw.push([x, h - pad_bot - norm * usable_h]);
         }
+        let pts = smooth_curve(&raw, pad_top, h - pad_bot, 3);
 
         let last = *pts.last().unwrap();
         shape = fill_area_smooth(
@@ -196,11 +200,11 @@ pub fn pressure_area_chart(series: &VecDeque<f32>, max_val: f32, color: Color, t
             &pts,
             h - pad_bot,
             color,
-            if t.dark { 0.28 } else { 0.22 },
-            0.015,
-            24,
+            if t.dark { 0.28 } else { 0.21 },
+            0.012,
+            20,
         );
-        shape = shape.stroke(pts, 1.75, color);
+        shape = shape.stroke(pts, 1.85, color);
         shape = draw_endpoint_dot(shape, last, color);
         shape
     })
@@ -240,13 +244,15 @@ pub fn dual_rate_chart(
         let usable_w = (w - pad_right).max(1.0);
         let usable_h = (h - pad_top - pad_bot).max(1.0);
 
-        let mut pts_a = Vec::with_capacity(n);
-        let mut pts_b = Vec::with_capacity(n);
+        let mut raw_a = Vec::with_capacity(n);
+        let mut raw_b = Vec::with_capacity(n);
         for i in 0..n {
             let x = (i as f32 / (n - 1) as f32) * usable_w;
-            pts_a.push([x, h - pad_bot - (a_vals[i] / peak).clamp(0.0, 1.0) * usable_h]);
-            pts_b.push([x, h - pad_bot - (b_vals[i] / peak).clamp(0.0, 1.0) * usable_h]);
+            raw_a.push([x, h - pad_bot - (a_vals[i] / peak).clamp(0.0, 1.0) * usable_h]);
+            raw_b.push([x, h - pad_bot - (b_vals[i] / peak).clamp(0.0, 1.0) * usable_h]);
         }
+        let pts_a = smooth_curve(&raw_a, pad_top, h - pad_bot, 3);
+        let pts_b = smooth_curve(&raw_b, pad_top, h - pad_bot, 3);
 
         let last_a = *pts_a.last().unwrap();
         let last_b = *pts_b.last().unwrap();
@@ -255,21 +261,21 @@ pub fn dual_rate_chart(
             &pts_a,
             h - pad_bot,
             color_a,
-            if t.dark { 0.22 } else { 0.17 },
+            if t.dark { 0.22 } else { 0.16 },
             0.01,
-            24,
+            20,
         );
         shape = fill_area_smooth(
             shape,
             &pts_b,
             h - pad_bot,
             color_b,
-            if t.dark { 0.20 } else { 0.15 },
+            if t.dark { 0.20 } else { 0.14 },
             0.01,
-            24,
+            20,
         );
-        shape = shape.stroke(pts_a, 1.65, color_a);
-        shape = shape.stroke(pts_b, 1.55, color_b);
+        shape = shape.stroke(pts_a, 1.75, color_a);
+        shape = shape.stroke(pts_b, 1.6, color_b);
         shape = draw_endpoint_dot(shape, last_a, color_a);
         shape = draw_endpoint_dot(shape, last_b, color_b);
         shape
@@ -278,10 +284,35 @@ pub fn dual_rate_chart(
     .h_full()
 }
 
-/// Auto-scaled single-series smooth area chart (e.g., total system power draw in Watts).
-pub fn auto_area_chart(series: &VecDeque<f32>, min_peak: f32, color: Color, t: Theme) -> El {
+/// Computes a clean Apple-style rounded Watt ceiling so low-power Apple Silicon (~2-6 W)
+/// and high-wattage desktops (~150-350 W) both use the chart height expressively.
+pub fn nice_power_ceiling(series: &VecDeque<f32>) -> f32 {
+    let peak = series.iter().copied().fold(0.0f32, f32::max);
+    let target = (peak * 1.25).max(1.0);
+    for step in [5.0, 10.0, 15.0, 25.0, 40.0, 65.0, 100.0, 150.0, 250.0, 400.0, 600.0] {
+        if target <= step {
+            return step;
+        }
+    }
+    ((target / 100.0).ceil() * 100.0).max(600.0)
+}
+
+/// Featured Apple-grade Power Draw oscilloscope with smooth monotone curves, subtle gridlines,
+/// and an optional dashed rolling-average reference line.
+pub fn power_area_chart(
+    series: &VecDeque<f32>,
+    ceiling: f32,
+    avg_watts: Option<f32>,
+    color: Color,
+    t: Theme,
+) -> El {
     let vals: Vec<f32> = series.iter().copied().collect();
     let grid_col = grid_color(t);
+    let avg_col = if t.dark {
+        Color::WHITE.alpha(0.24)
+    } else {
+        Color::BLACK.alpha(0.22)
+    };
 
     canvas_with(move |[w, h], _dpr| {
         let mut shape = Shape::new().view_box(w, h);
@@ -291,19 +322,27 @@ pub fn auto_area_chart(series: &VecDeque<f32>, min_peak: f32, color: Color, t: T
         if n < 2 || w <= 4.0 || h <= 4.0 {
             return shape;
         }
-        let scale = (vals.iter().copied().fold(min_peak, f32::max) * 1.15).max(1.0);
-        let pad_top = 6.0;
-        let pad_bot = 2.0;
-        let pad_right = 5.0;
+        let scale = ceiling.max(1.0);
+        let pad_top = 8.0;
+        let pad_bot = 3.0;
+        let pad_right = 6.0;
         let usable_w = (w - pad_right).max(1.0);
         let usable_h = (h - pad_top - pad_bot).max(1.0);
 
-        let mut pts = Vec::with_capacity(n);
+        if let Some(avg) = avg_watts
+            && avg > 0.1
+        {
+            let y_avg = (h - pad_bot - (avg / scale).clamp(0.0, 1.0) * usable_h).round();
+            shape = draw_dashed_hline(shape, 0.0, usable_w, y_avg, 4.0, 4.0, avg_col);
+        }
+
+        let mut raw = Vec::with_capacity(n);
         for (i, &v) in vals.iter().enumerate() {
             let x = (i as f32 / (n - 1) as f32) * usable_w;
             let norm = (v / scale).clamp(0.0, 1.0);
-            pts.push([x, h - pad_bot - norm * usable_h]);
+            raw.push([x, h - pad_bot - norm * usable_h]);
         }
+        let pts = smooth_curve(&raw, pad_top, h - pad_bot, 4);
 
         let last = *pts.last().unwrap();
         shape = fill_area_smooth(
@@ -311,16 +350,23 @@ pub fn auto_area_chart(series: &VecDeque<f32>, min_peak: f32, color: Color, t: T
             &pts,
             h - pad_bot,
             color,
-            if t.dark { 0.26 } else { 0.20 },
-            0.015,
+            if t.dark { 0.30 } else { 0.22 },
+            0.01,
             24,
         );
-        shape = shape.stroke(pts, 1.75, color);
+        shape = shape.stroke(pts, 2.0, color);
         shape = draw_endpoint_dot(shape, last, color);
         shape
     })
     .w_full()
     .h_full()
+}
+
+/// Auto-scaled single-series smooth area chart (e.g., total system power draw in Watts).
+#[allow(dead_code)]
+pub fn auto_area_chart(series: &VecDeque<f32>, min_peak: f32, color: Color, t: Theme) -> El {
+    let ceiling = (series.iter().copied().fold(min_peak, f32::max) * 1.15).max(1.0);
+    power_area_chart(series, ceiling, None, color, t)
 }
 
 /// Dual-curve thermal trend chart scaled cleanly between 20°C and 100°C.
@@ -356,27 +402,29 @@ pub fn dual_temp_chart(
         let has_gpu = g_vals.iter().any(|&v| v > 1.0);
 
         if has_cpu {
-            let mut pts = Vec::with_capacity(n);
+            let mut raw = Vec::with_capacity(n);
             for (i, &v) in c_vals.iter().enumerate() {
                 let x = (i as f32 / (n - 1) as f32) * usable_w;
                 let norm = ((v - min_c) / span).clamp(0.0, 1.0);
-                pts.push([x, h - pad_bot - norm * usable_h]);
+                raw.push([x, h - pad_bot - norm * usable_h]);
             }
+            let pts = smooth_curve(&raw, pad_top, h - pad_bot, 3);
             let last = *pts.last().unwrap();
-            shape = fill_area_smooth(shape, &pts, h - pad_bot, cpu_col, 0.20, 0.01, 24);
-            shape = shape.stroke(pts, 1.65, cpu_col);
+            shape = fill_area_smooth(shape, &pts, h - pad_bot, cpu_col, 0.22, 0.01, 20);
+            shape = shape.stroke(pts, 1.8, cpu_col);
             shape = draw_endpoint_dot(shape, last, cpu_col);
         }
         if has_gpu {
-            let mut pts = Vec::with_capacity(n);
+            let mut raw = Vec::with_capacity(n);
             for (i, &v) in g_vals.iter().enumerate() {
                 let x = (i as f32 / (n - 1) as f32) * usable_w;
                 let norm = ((v - min_c) / span).clamp(0.0, 1.0);
-                pts.push([x, h - pad_bot - norm * usable_h]);
+                raw.push([x, h - pad_bot - norm * usable_h]);
             }
+            let pts = smooth_curve(&raw, pad_top, h - pad_bot, 3);
             let last = *pts.last().unwrap();
-            shape = fill_area_smooth(shape, &pts, h - pad_bot, gpu_col, 0.18, 0.01, 24);
-            shape = shape.stroke(pts, 1.65, gpu_col);
+            shape = fill_area_smooth(shape, &pts, h - pad_bot, gpu_col, 0.18, 0.01, 20);
+            shape = shape.stroke(pts, 1.75, gpu_col);
             shape = draw_endpoint_dot(shape, last, gpu_col);
         }
         shape
@@ -437,6 +485,58 @@ fn draw_grid(mut shape: Shape, w: f32, h: f32, col: Color) -> Shape {
         shape = shape.line([0.0, y], [w, y], 1.0, LineCap::Butt, col);
     }
     shape
+}
+
+fn draw_dashed_hline(
+    mut shape: Shape,
+    x0: f32,
+    x1: f32,
+    y: f32,
+    dash: f32,
+    gap: f32,
+    col: Color,
+) -> Shape {
+    let mut x = x0;
+    while x < x1 {
+        let end = (x + dash).min(x1);
+        shape = shape.line([x, y], [end, y], 1.0, LineCap::Butt, col);
+        x += dash + gap;
+    }
+    shape
+}
+
+/// Smooth Catmull-Rom curve subdivision clamped cleanly inside `[min_y, max_y]` so telemetry
+/// lines flow like macOS Instruments / Apple Battery graphs with zero ringing or overshoot.
+fn smooth_curve(pts: &[[f32; 2]], min_y: f32, max_y: f32, subdiv: usize) -> Vec<[f32; 2]> {
+    let n = pts.len();
+    if n < 3 || subdiv <= 1 {
+        return pts.to_vec();
+    }
+    let mut out = Vec::with_capacity((n - 1) * subdiv + 1);
+    for i in 0..n - 1 {
+        let p0 = pts[i.saturating_sub(1)];
+        let p1 = pts[i];
+        let p2 = pts[i + 1];
+        let p3 = pts[(i + 2).min(n - 1)];
+        let lo = p1[1].min(p2[1]).max(min_y);
+        let hi = p1[1].max(p2[1]).min(max_y);
+
+        out.push(p1);
+        for s in 1..subdiv {
+            let t = s as f32 / subdiv as f32;
+            let t2 = t * t;
+            let t3 = t2 * t;
+            let x = p1[0] + (p2[0] - p1[0]) * t;
+            let y = 0.5
+                * ((2.0 * p1[1])
+                    + (-p0[1] + p2[1]) * t
+                    + (2.0 * p0[1] - 5.0 * p1[1] + 4.0 * p2[1] - p3[1]) * t2
+                    + (-p0[1] + 3.0 * p1[1] - 3.0 * p2[1] + p3[1]) * t3);
+            out.push([x, y.clamp(lo, hi)]);
+        }
+    }
+    out.push(*pts.last().unwrap());
+    out
 }
 
 fn draw_endpoint_dot(mut shape: Shape, pt: [f32; 2], col: Color) -> Shape {

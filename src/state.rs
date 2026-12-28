@@ -439,7 +439,11 @@ impl ActivityApp {
                 if q.is_empty() {
                     return true;
                 }
-                p.name.to_lowercase().contains(&q) || p.cmdline.to_lowercase().contains(&q)
+                p.name.to_lowercase().contains(&q)
+                    || p.cmdline.to_lowercase().contains(&q)
+                    || p.detail
+                        .as_deref()
+                        .is_some_and(|d| d.to_lowercase().contains(&q))
             })
             .map(|(i, _)| i)
             .collect();
@@ -484,6 +488,9 @@ impl ActivityApp {
                 p.name.to_lowercase().contains(&q)
                     || p.user.to_lowercase().contains(&q)
                     || p.cmdline.to_lowercase().contains(&q)
+                    || p.detail
+                        .as_deref()
+                        .is_some_and(|d| d.to_lowercase().contains(&q))
                     || p.pid.to_string().contains(&q)
             })
             .map(|(i, _)| i)

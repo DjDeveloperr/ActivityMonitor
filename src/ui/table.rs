@@ -262,19 +262,32 @@ fn process_row(
                                 if selected { Color::WHITE } else { badge_tint },
                             )),
                     )
-                    .child(
-                        label_trunc(
-                            &p.name,
-                            if selected {
-                                theme::BODY_STRONG
-                            } else {
-                                theme::BODY
-                            },
-                            primary_ink,
-                        )
-                        .grow(1.0)
-                        .shrink(),
-                    )
+                    .child({
+                        let mut name_row = row()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .gap(7.0)
+                            .center_y()
+                            .child(label_trunc(
+                                &p.name,
+                                if selected {
+                                    theme::BODY_STRONG
+                                } else {
+                                    theme::BODY
+                                },
+                                primary_ink,
+                            ));
+                        if let Some(detail) = &p.detail {
+                            name_row = name_row.child(
+                                label_trunc(detail, theme::CAPTION, subtle_ink)
+                                    .grow(1.0)
+                                    .shrink()
+                                    .min_w(0.0),
+                            );
+                        }
+                        name_row
+                    })
             }
             SortCol::Cpu => {
                 let hot = !selected && p.cpu_pct >= 45.0;

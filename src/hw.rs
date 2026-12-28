@@ -31,7 +31,10 @@ pub struct GpuDevice {
     pub name: String,
     pub vendor: String,
     pub driver: String,
+    pub unified_memory: bool,
     pub util_pct: f32,
+    pub tiler_pct: Option<f32>,
+    pub renderer_pct: Option<f32>,
     pub mem_util_pct: f32,
     pub vram_used_bytes: u64,
     pub vram_total_bytes: u64,
@@ -41,6 +44,7 @@ pub struct GpuDevice {
     pub fan_pct: Option<u8>,
     pub core_clock_mhz: Option<u32>,
     pub mem_clock_mhz: Option<u32>,
+    pub pstate: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -105,6 +109,10 @@ pub struct BatteryDetails {
     pub health_pct: Option<f32>,
     pub cycles: Option<u32>,
     pub voltage_v: Option<f32>,
+    pub ac_input_watts: Option<f32>,
+    pub ac_limit_watts: Option<f32>,
+    pub time_to_empty_mins: Option<u32>,
+    pub time_to_full_mins: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,7 +120,30 @@ pub enum ThermalCategory {
     Cpu,
     Gpu,
     Storage,
+    Power,
     System,
+}
+
+/// Memory compression (`zswap` / WKdm) and dynamic swap (`aurora-pagerd`) telemetry.
+#[derive(Clone, Debug, Default)]
+pub struct MemoryCompressionInfo {
+    pub pagerd_active: bool,
+    pub pressure_level: String,
+    pub zswap_enabled: bool,
+    pub compressor: String,
+    pub max_pool_percent: u32,
+    pub compressed_pool_bytes: u64,
+    pub uncompressed_bytes: u64,
+    pub written_back_bytes: u64,
+    pub psi_some_avg10: Option<f32>,
+    pub psi_full_avg10: Option<f32>,
+    pub dynamic_swap_count: u32,
+    pub dynamic_swap_total_bytes: u64,
+    pub dynamic_swap_used_bytes: u64,
+    pub dynamic_swap_cap_bytes: u64,
+    pub dynamic_swap_encrypted: bool,
+    pub total_grows: u64,
+    pub total_shrinks: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -159,7 +190,9 @@ pub struct HardwareSnapshot {
     pub rapl_restricted: bool,
     pub battery: Option<BatteryDetails>,
     pub thermals: Vec<ThermalSensor>,
+    pub thermal_pressure: Option<u32>,
     pub fans: Vec<FanChannel>,
+    pub mem_compression: MemoryCompressionInfo,
 }
 
 /// Rolling 60-sample device histories for Performance & Power/Thermals charts.
@@ -342,6 +375,8 @@ pub struct HardwareCollector {
     prev_disks: HashMap<String, DiskPrev>,
     prev_nets: HashMap<String, NetPrev>,
     prev_rapl: HashMap<PathBuf, (u64, Instant)>,
+    prev_gpu_busy: HashMap<String, u64>,
+    prev_fdinfo_ns: HashMap<String, u64>,
     has_nvidia_smi: bool,
     cpu_model: String,
     physical_cores: usize,
@@ -368,6 +403,8 @@ impl HardwareCollector {
             prev_disks: HashMap::new(),
             prev_nets: HashMap::new(),
             prev_rapl: HashMap::new(),
+            prev_gpu_busy: HashMap::new(),
+            prev_fdinfo_ns: HashMap::new(),
             has_nvidia_smi,
             cpu_model,
             physical_cores,
@@ -392,14 +429,35 @@ impl HardwareCollector {
         self.ipv4_tick = self.ipv4_tick.wrapping_add(1);
 
         let cpu = self.sample_cpu(dt);
-        let gpus = self.sample_gpus();
+        let gpus = self.sample_gpus(dt);
         let disks = self.sample_disks(dt);
         let nets = self.sample_nets(dt);
-        let battery = read_system_battery();
+        let mut battery = read_system_battery();
         let (power_rails, rapl_restricted) = self.sample_power_rails(now, &gpus, battery.as_ref());
         let total_power_watts = compute_total_power(&power_rails, battery.as_ref());
-        let thermals = sample_thermals(&gpus);
+        if let Some(bat) = battery.as_mut() {
+            if bat.ac_input_watts.is_none()
+                && let Some(ac) = power_rails.iter().find(|r| r.name == "AC Input Power")
+            {
+                bat.ac_input_watts = Some(ac.watts);
+            }
+            if !bat.on_ac
+                && bat.time_to_empty_mins.is_none()
+                && let Some(now_wh) = bat.energy_now_wh
+            {
+                let draw = bat
+                    .power_watts
+                    .filter(|&w| w > 0.3)
+                    .unwrap_or(total_power_watts);
+                if draw > 0.3 {
+                    let mins = ((now_wh / draw) * 60.0).round().clamp(1.0, 6000.0) as u32;
+                    bat.time_to_empty_mins = Some(mins);
+                }
+            }
+        }
+        let (thermals, thermal_pressure) = sample_thermals(&gpus);
         let fans = sample_fans(&gpus);
+        let mem_compression = sample_memory_compression();
 
         HardwareSnapshot {
             cpu,
@@ -411,7 +469,9 @@ impl HardwareCollector {
             rapl_restricted,
             battery,
             thermals,
+            thermal_pressure,
             fans,
+            mem_compression,
         }
     }
 
@@ -493,7 +553,7 @@ impl HardwareCollector {
         }
     }
 
-    fn sample_gpus(&self) -> Vec<GpuDevice> {
+    fn sample_gpus(&mut self, dt: f64) -> Vec<GpuDevice> {
         let mut gpus = Vec::new();
         let mut has_nvidia = false;
 
@@ -529,8 +589,13 @@ impl HardwareCollector {
                 if has_nvidia && driver.contains("nvidia") {
                     continue;
                 }
-                // Skip simpledrm / virtual dummy framebuffers if real GPUs exist.
-                if driver == "simpledrm" {
+                // Skip simpledrm and display-only KMS controllers (e.g. Apple DCP `apple-drm`
+                // display-subsystem on Aurora Silicon, which has no 3D/compute render node).
+                if driver == "simpledrm"
+                    || driver == "apple-drm"
+                    || uevent.contains("OF_NAME=display-subsystem")
+                    || uevent.contains("display-subsystem")
+                {
                     continue;
                 }
 
@@ -538,41 +603,128 @@ impl HardwareCollector {
                     .unwrap_or_default()
                     .trim()
                     .to_lowercase();
-                let vendor = match vendor_id.as_str() {
-                    "0x1002" => "AMD",
-                    "0x10de" => "NVIDIA",
-                    "0x8086" => "Intel",
-                    "0x106b" => "Apple",
-                    _ => "GPU",
+
+                let is_apple_agx = driver == "drm_aurora"
+                    || driver == "asahi"
+                    || driver.contains("agx")
+                    || uevent.contains("apple,agx");
+
+                let has_render_node = fs::read_dir(dev_dir.join("drm"))
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .any(|e| {
+                        e.file_name()
+                            .to_str()
+                            .is_some_and(|n| n.starts_with("renderD"))
+                    });
+
+                // Skip non-PCI display-only KMS devices that expose neither a render node nor
+                // GPU telemetry attributes.
+                if vendor_id.is_empty()
+                    && !is_apple_agx
+                    && !has_render_node
+                    && !dev_dir.join("gpu_busy_percent").exists()
+                    && !dev_dir.join("agx_stats").exists()
+                {
+                    continue;
+                }
+
+                let vendor = if is_apple_agx {
+                    "Apple"
+                } else {
+                    match vendor_id.as_str() {
+                        "0x1002" => "AMD",
+                        "0x10de" => "NVIDIA",
+                        "0x8086" => "Intel",
+                        "0x106b" => "Apple",
+                        _ => "GPU",
+                    }
                 }
                 .to_owned();
 
-                let util_pct = fs::read_to_string(dev_dir.join("gpu_busy_percent"))
+                let mut util_pct = fs::read_to_string(dev_dir.join("gpu_busy_percent"))
                     .ok()
                     .and_then(|s| s.trim().parse::<f32>().ok())
                     .unwrap_or(0.0);
+                let mut tiler_pct = None;
+                let mut renderer_pct = None;
+                let mut pstate = None;
 
-                let vram_used_bytes = fs::read_to_string(dev_dir.join("mem_info_vram_used"))
+                let mut vram_used_bytes = fs::read_to_string(dev_dir.join("mem_info_vram_used"))
                     .ok()
                     .and_then(|s| s.trim().parse::<u64>().ok())
                     .unwrap_or(0);
-                let vram_total_bytes = fs::read_to_string(dev_dir.join("mem_info_vram_total"))
+                let mut vram_total_bytes = fs::read_to_string(dev_dir.join("mem_info_vram_total"))
                     .ok()
                     .and_then(|s| s.trim().parse::<u64>().ok())
                     .unwrap_or(0);
+                let (mut temp_c, mut power_watts, power_limit_watts, fan_pct) =
+                    read_drm_hwmon(&dev_dir.join("hwmon"));
+                let mut core_clock_mhz = read_amd_sclk_mhz(&dev_dir)
+                    .or_else(|| read_intel_freq_mhz(&dev_dir));
+
+                if is_apple_agx {
+                    if let Some(agx) = read_agx_stats(&dev_dir) {
+                        let busy_delta_pct = if let Some(busy_ns) = agx.busy_ns {
+                            let pct = self
+                                .prev_gpu_busy
+                                .get(&card)
+                                .map(|&prev| {
+                                    let dns = busy_ns.saturating_sub(prev) as f64;
+                                    ((dns / (dt * 1_000_000_000.0)) * 100.0).clamp(0.0, 100.0)
+                                        as f32
+                                })
+                                .unwrap_or(0.0);
+                            self.prev_gpu_busy.insert(card.clone(), busy_ns);
+                            pct
+                        } else {
+                            0.0
+                        };
+                        let fw_util = agx
+                            .util_device_pct
+                            .unwrap_or(0.0)
+                            .max(agx.util_renderer_pct.unwrap_or(0.0));
+                        util_pct = fw_util.max(busy_delta_pct).clamp(0.0, 100.0);
+                        tiler_pct = agx.util_tiler_pct;
+                        renderer_pct = agx.util_renderer_pct;
+                        pstate = agx.pstate;
+                        if let Some(hz) = agx.achieved_freq_hz
+                            && hz > 0
+                        {
+                            core_clock_mhz = Some((hz / 1_000_000) as u32);
+                        }
+                        if let Some(mw) = agx.power_mw {
+                            power_watts = Some(mw / 1000.0);
+                        }
+                        if let Some(tc) = agx.temp_c {
+                            temp_c = Some(tc);
+                        }
+                    } else if let Some(fd_pct) =
+                        sample_drm_fdinfo_util(&mut self.prev_fdinfo_ns, "aurora-agx", dt)
+                    {
+                        util_pct = fd_pct;
+                    }
+
+                    if let Some((used, limit)) = read_agx_gpu_memory(&dev_dir) {
+                        vram_used_bytes = used;
+                        vram_total_bytes = limit;
+                    }
+                    if temp_c.is_none() {
+                        temp_c = read_macsmc_gpu_temp();
+                    }
+                }
+
                 let mem_util_pct = if vram_total_bytes > 0 {
                     (vram_used_bytes as f64 / vram_total_bytes as f64 * 100.0) as f32
                 } else {
                     0.0
                 };
 
-                let (temp_c, power_watts, power_limit_watts, fan_pct) =
-                    read_drm_hwmon(&dev_dir.join("hwmon"));
-
-                let core_clock_mhz = read_amd_sclk_mhz(&dev_dir)
-                    .or_else(|| read_intel_freq_mhz(&dev_dir));
-
-                let name = if vendor == "AMD" {
+                let name = if is_apple_agx {
+                    detect_apple_gpu_name(&uevent, &self.cpu_model)
+                } else if vendor == "AMD" {
                     if vram_total_bytes > 0 && vram_total_bytes <= 1024 * 1024 * 1024 {
                         "AMD Radeon Integrated Graphics".into()
                     } else {
@@ -589,7 +741,10 @@ impl HardwareCollector {
                     name,
                     vendor,
                     driver,
+                    unified_memory: is_apple_agx,
                     util_pct,
+                    tiler_pct,
+                    renderer_pct,
                     mem_util_pct,
                     vram_used_bytes,
                     vram_total_bytes,
@@ -599,6 +754,7 @@ impl HardwareCollector {
                     fan_pct,
                     core_clock_mhz,
                     mem_clock_mhz: None,
+                    pstate,
                 });
             }
         }
@@ -649,6 +805,8 @@ impl HardwareCollector {
             .collect();
         names.sort();
 
+        let mounted_sources = read_mounted_block_sources();
+
         for name in names {
             let base = Path::new("/sys/block").join(&name);
             let sectors: u64 = fs::read_to_string(base.join("size"))
@@ -659,6 +817,11 @@ impl HardwareCollector {
                 continue;
             }
             let capacity_bytes = sectors * 512;
+            // Filter out tiny unpartitioned, unmounted internal secondary NVMe namespaces
+            // (e.g., Apple ANS2 firmware/NVRAM/sysconfig namespaces nvme0n2..nvme0n4).
+            if is_auxiliary_nvme_namespace(&name, &base, capacity_bytes, &mounted_sources) {
+                continue;
+            }
             let model = fs::read_to_string(base.join("device/model"))
                 .ok()
                 .map(|s| s.trim().to_owned())
@@ -920,11 +1083,28 @@ impl HardwareCollector {
                     .unwrap_or_default()
                     .trim()
                     .to_lowercase();
-                // Skip amdgpu since it is already attached to its GpuDevice above.
-                if chip == "amdgpu" {
+                // Skip amdgpu (attached to GpuDevice) and battery/ac duplicates when BatteryDetails exists.
+                if chip == "amdgpu"
+                    || ((chip == "macsmc_battery" || chip == "macsmc_ac") && battery.is_some())
+                {
                     continue;
                 }
-                for idx in 1..=6 {
+                let indices = hwmon_channel_indices(&dir, "power");
+                let is_macsmc = chip.contains("macsmc");
+                for idx in indices {
+                    let lbl_raw = fs::read_to_string(dir.join(format!("power{idx}_label")))
+                        .ok()
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty());
+                    // On Apple SMC hwmon, skip raw low-level 4-char SMC debug rails ("SMC PP*")
+                    // and keep clean named rails like "Total System Power" / "AC Input Power".
+                    if is_macsmc
+                        && lbl_raw
+                            .as_deref()
+                            .is_none_or(|l| l.starts_with("SMC "))
+                    {
+                        continue;
+                    }
                     let p_avg = dir.join(format!("power{idx}_average"));
                     let p_in = dir.join(format!("power{idx}_input"));
                     let raw = fs::read_to_string(&p_avg)
@@ -934,23 +1114,24 @@ impl HardwareCollector {
                     let Some(uw) = raw else {
                         continue;
                     };
-                    let watts = (uw / 1_000_000.0) as f32;
+                    let watts = (uw.abs() / 1_000_000.0) as f32;
                     if !(0.05..=800.0).contains(&watts) {
                         continue;
                     }
-                    let lbl = fs::read_to_string(dir.join(format!("power{idx}_label")))
-                        .ok()
-                        .map(|s| s.trim().to_owned())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| format!("{chip} Power {idx}"));
+                    let lbl = lbl_raw.unwrap_or_else(|| format!("{chip} Power {idx}"));
+                    let lbl_low = lbl.to_lowercase();
                     let cat = if chip.contains("zen")
                         || chip.contains("k10")
                         || chip.contains("core")
                         || chip.contains("cpu")
-                        || lbl.to_lowercase().contains("cpu")
-                        || lbl.to_lowercase().contains("core")
+                        || lbl_low.contains("cpu")
+                        || lbl_low.contains("core")
                     {
                         PowerCategory::Cpu
+                    } else if lbl_low.contains("gpu") {
+                        PowerCategory::Gpu
+                    } else if lbl_low.contains("dram") || lbl_low.contains("mem") {
+                        PowerCategory::Memory
                     } else {
                         PowerCategory::System
                     };
@@ -965,16 +1146,18 @@ impl HardwareCollector {
             }
         }
 
-        // 4. Laptop battery total discharge / charge power
+        // 4. Laptop battery discharge / charge power
+        let has_total_sys_rail = rails.iter().any(|r| r.name == "Total System Power");
         if let Some(bat) = battery
             && let Some(w) = bat.power_watts
             && w > 0.1
+            && !(has_total_sys_rail && !bat.on_ac)
         {
             rails.push(PowerRail {
                 name: if bat.on_ac {
-                    "Battery / System Input".into()
+                    "Battery Charge / AC".into()
                 } else {
-                    "System Total (Battery)".into()
+                    "Battery Discharge".into()
                 },
                 source: bat.name.clone(),
                 watts: w,
@@ -990,6 +1173,12 @@ impl HardwareCollector {
 }
 
 fn compute_total_power(rails: &[PowerRail], battery: Option<&BatteryDetails>) -> f32 {
+    // Prefer whole-system SMC power rail when available (accurate on AC and battery).
+    if let Some(sys_total) = rails.iter().find(|r| r.name == "Total System Power")
+        && sys_total.watts >= 0.2
+    {
+        return sys_total.watts;
+    }
     if let Some(bat) = battery
         && !bat.on_ac
         && let Some(w) = bat.power_watts
@@ -1002,7 +1191,11 @@ fn compute_total_power(rails: &[PowerRail], battery: Option<&BatteryDetails>) ->
     rails
         .iter()
         .filter(|r| !(has_pkg && r.name == "CPU Cores"))
-        .filter(|r| !r.name.starts_with("System Total") && !r.name.starts_with("Battery / System"))
+        .filter(|r| {
+            !r.name.starts_with("System Total")
+                && !r.name.starts_with("Battery ")
+                && r.name != "AC Input Power"
+        })
         .map(|r| r.watts)
         .sum()
 }
@@ -1062,6 +1255,34 @@ fn read_static_cpu_info() -> (String, usize, u64) {
         }
     }
 
+    // On ARM64/Apple Silicon, `/proc/cpuinfo` lacks `core id`; inspect sysfs topology instead.
+    if pairs.is_empty()
+        && let Ok(entries) = fs::read_dir("/sys/devices/system/cpu")
+    {
+        let mut online_cpus = 0usize;
+        for e in entries.flatten() {
+            let name = e.file_name();
+            let Some(s) = name.to_str() else { continue };
+            if !s.starts_with("cpu") || !s[3..].chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            online_cpus += 1;
+            let topo = e.path().join("topology");
+            let pkg = fs::read_to_string(topo.join("physical_package_id"))
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .unwrap_or(0);
+            if let Ok(cid_str) = fs::read_to_string(topo.join("core_id"))
+                && let Ok(cid) = cid_str.trim().parse::<u32>()
+            {
+                pairs.insert((pkg, cid));
+            }
+        }
+        if pairs.is_empty() && online_cpus > 0 {
+            return (model, online_cpus, cache_kb);
+        }
+    }
+
     (model, pairs.len(), cache_kb)
 }
 
@@ -1091,14 +1312,27 @@ fn read_avg_cpu_ghz() -> f32 {
 }
 
 fn read_max_cpu_ghz() -> f32 {
-    for rel in ["cpuinfo_max_freq", "scaling_max_freq"] {
-        if let Ok(txt) = fs::read_to_string(format!("/sys/devices/system/cpu/cpu0/cpufreq/{rel}"))
-            && let Ok(khz) = txt.trim().parse::<f64>()
-        {
-            return (khz / 1_000_000.0) as f32;
+    let mut max_khz = 0.0f64;
+    if let Ok(entries) = fs::read_dir("/sys/devices/system/cpu") {
+        for e in entries.flatten() {
+            let name = e.file_name();
+            let Some(s) = name.to_str() else { continue };
+            if !s.starts_with("cpu") || !s[3..].chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            for rel in ["cpufreq/cpuinfo_max_freq", "cpufreq/scaling_max_freq"] {
+                if let Ok(txt) = fs::read_to_string(e.path().join(rel))
+                    && let Ok(khz) = txt.trim().parse::<f64>()
+                {
+                    if khz > max_khz {
+                        max_khz = khz;
+                    }
+                    break;
+                }
+            }
         }
     }
-    0.0
+    (max_khz / 1_000_000.0) as f32
 }
 
 fn query_nvidia_gpus() -> Vec<GpuDevice> {
@@ -1140,7 +1374,10 @@ fn query_nvidia_gpus() -> Vec<GpuDevice> {
             name,
             vendor: "NVIDIA".into(),
             driver,
+            unified_memory: false,
             util_pct,
+            tiler_pct: None,
+            renderer_pct: None,
             mem_util_pct,
             vram_used_bytes,
             vram_total_bytes,
@@ -1150,6 +1387,7 @@ fn query_nvidia_gpus() -> Vec<GpuDevice> {
             fan_pct,
             core_clock_mhz,
             mem_clock_mhz,
+            pstate: None,
         });
     }
     list
@@ -1328,6 +1566,18 @@ fn read_system_battery() -> Option<BatteryDetails> {
             .ok()
             .and_then(|s| s.trim().parse::<f64>().ok())
             .map(|uv| (uv / 1_000_000.0) as f32);
+        let time_to_empty_mins = fs::read_to_string(p.join("time_to_empty_now"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|&s| s > 0 && s < 360_000)
+            .map(|s| (s / 60).max(1));
+        let time_to_full_mins = fs::read_to_string(p.join("time_to_full_now"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|&s| s > 0 && s < 360_000)
+            .map(|s| (s / 60).max(1));
+
+        let (ac_input_watts, ac_limit_watts) = read_ac_adapter_power();
 
         return Some(BatteryDetails {
             name,
@@ -1340,13 +1590,56 @@ fn read_system_battery() -> Option<BatteryDetails> {
             health_pct,
             cycles,
             voltage_v,
+            ac_input_watts,
+            ac_limit_watts,
+            time_to_empty_mins,
+            time_to_full_mins,
         });
     }
     None
 }
 
-fn sample_thermals(gpus: &[GpuDevice]) -> Vec<ThermalSensor> {
+fn read_ac_adapter_power() -> (Option<f32>, Option<f32>) {
+    let Ok(entries) = fs::read_dir("/sys/class/power_supply") else {
+        return (None, None);
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let kind = fs::read_to_string(p.join("type")).unwrap_or_default();
+        if !matches!(
+            kind.trim(),
+            "Mains" | "USB" | "USB_PD" | "USB_C" | "USB_DCP" | "USB_CDP"
+        ) {
+            continue;
+        }
+        let online = fs::read_to_string(p.join("online"))
+            .unwrap_or_default()
+            .trim()
+            == "1";
+        if !online {
+            continue;
+        }
+        let input_w = fs::read_to_string(p.join("power_now"))
+            .ok()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .map(|uw| (uw.abs() / 1_000_000.0) as f32)
+            .filter(|&w| w > 0.05 && w < 400.0);
+        let limit_w = fs::read_to_string(p.join("input_power_limit"))
+            .ok()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .map(|uw| (uw.abs() / 1_000_000.0) as f32)
+            .filter(|&w| w >= 1.0 && w < 400.0);
+        if input_w.is_some() || limit_w.is_some() {
+            return (input_w, limit_w);
+        }
+    }
+    (None, None)
+}
+
+fn sample_thermals(gpus: &[GpuDevice]) -> (Vec<ThermalSensor>, Option<u32>) {
     let mut sensors = Vec::new();
+    let mut thermal_pressure: Option<u32> = None;
+    let mut has_smc_battery_temp = false;
 
     // Include NVIDIA GPU temperatures first (not exposed via hwmon).
     for g in gpus {
@@ -1369,7 +1662,7 @@ fn sample_thermals(gpus: &[GpuDevice]) -> Vec<ThermalSensor> {
         let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
         dirs.sort();
 
-        for dir in dirs {
+        for dir in &dirs {
             let chip = fs::read_to_string(dir.join("name"))
                 .unwrap_or_default()
                 .trim()
@@ -1378,8 +1671,22 @@ fn sample_thermals(gpus: &[GpuDevice]) -> Vec<ThermalSensor> {
                 continue;
             }
             let chip_low = chip.to_lowercase();
+            let hw_id = dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("hw");
 
-            for idx in 1..=12 {
+            if chip_low.contains("macsmc_hwmon")
+                && let Ok(lvl) = fs::read_to_string(dir.join("thermal_pressure_level"))
+                && let Ok(v) = lvl.trim().parse::<u32>()
+            {
+                thermal_pressure = Some(v);
+            }
+
+            let indices = hwmon_channel_indices(dir, "temp");
+            let mut smc_gpu_temps: Vec<f32> = Vec::new();
+
+            for idx in indices {
                 let inp = dir.join(format!("temp{idx}_input"));
                 let Ok(txt) = fs::read_to_string(&inp) else {
                     continue;
@@ -1397,6 +1704,32 @@ fn sample_thermals(gpus: &[GpuDevice]) -> Vec<ThermalSensor> {
                     .map(|s| s.trim().to_owned())
                     .filter(|s| !s.is_empty());
 
+                if chip_low.contains("macsmc_hwmon") {
+                    if let Some(lbl) = raw_label.as_deref() {
+                        // Skip 70+ low-level raw SMC 4-char debug registers.
+                        if lbl.starts_with("SMC ") {
+                            continue;
+                        }
+                        // Aggregate live GPU diode readings into a single clean GPU Die sensor.
+                        if lbl.starts_with("GPU Tg") {
+                            smc_gpu_temps.push(temp_c);
+                            continue;
+                        }
+                        if lbl == "Battery Hotspot" {
+                            has_smc_battery_temp = true;
+                        }
+                    } else {
+                        continue;
+                    }
+                } else if chip_low.contains("apple_pmp") {
+                    // Keep only the aggregate PMP die hotspot; skip raw internal Ta/Te/Tp keys.
+                    if let Some(lbl) = raw_label.as_deref()
+                        && !lbl.to_lowercase().contains("hotspot")
+                    {
+                        continue;
+                    }
+                }
+
                 let high_c = fs::read_to_string(dir.join(format!("temp{idx}_max")))
                     .ok()
                     .and_then(|s| s.trim().parse::<f32>().ok())
@@ -1409,11 +1742,6 @@ fn sample_thermals(gpus: &[GpuDevice]) -> Vec<ThermalSensor> {
                     .filter(|v| (40.0..140.0).contains(v));
 
                 let (category, name) = classify_thermal(&chip_low, raw_label.as_deref(), idx);
-                let hw_id = dir
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("hw");
-
                 sensors.push(ThermalSensor {
                     id: format!("{hw_id}-t{idx}"),
                     name,
@@ -1424,28 +1752,94 @@ fn sample_thermals(gpus: &[GpuDevice]) -> Vec<ThermalSensor> {
                     crit_c,
                 });
             }
+
+            if !smc_gpu_temps.is_empty() {
+                let peak = smc_gpu_temps.iter().copied().fold(0.0f32, f32::max);
+                sensors.push(ThermalSensor {
+                    id: format!("{hw_id}-gpu-peak"),
+                    name: "Apple GPU Die".into(),
+                    chip: chip.clone(),
+                    category: ThermalCategory::Gpu,
+                    temp_c: peak,
+                    high_c: Some(85.0),
+                    crit_c: Some(100.0),
+                });
+            }
         }
     }
 
-    // Order cleanly: CPU → GPU → Storage → System, highest temp first within category.
+    // Deduplicate redundant macsmc_battery sensor if macsmc_hwmon already provides Battery Hotspot.
+    if has_smc_battery_temp {
+        sensors.retain(|s| !s.chip.eq_ignore_ascii_case("macsmc_battery"));
+    }
+
+    // Order cleanly: CPU → GPU → Storage → Power → System.
     sensors.sort_by(|a, b| {
         let ord = |c: ThermalCategory| match c {
             ThermalCategory::Cpu => 0,
             ThermalCategory::Gpu => 1,
             ThermalCategory::Storage => 2,
-            ThermalCategory::System => 3,
+            ThermalCategory::Power => 3,
+            ThermalCategory::System => 4,
         };
         ord(a.category)
             .cmp(&ord(b.category))
-            .then_with(|| b.temp_c.total_cmp(&a.temp_c))
+            .then_with(|| {
+                // Keep numbered clusters/chassis in natural order; otherwise hottest first.
+                let a_hotspot = a.name.contains("Hotspot") || a.name.contains("Package");
+                let b_hotspot = b.name.contains("Hotspot") || b.name.contains("Package");
+                b_hotspot
+                    .cmp(&a_hotspot)
+                    .then_with(|| b.temp_c.total_cmp(&a.temp_c))
+            })
     });
 
-    // Cap motherboard generic unnamed sensors if there are tons, keeping the top 16 total.
-    sensors.truncate(16);
-    sensors
+    sensors.truncate(24);
+    (sensors, thermal_pressure)
 }
 
 fn classify_thermal(chip_low: &str, raw_label: Option<&str>, idx: usize) -> (ThermalCategory, String) {
+    if chip_low.contains("macsmc_hwmon") {
+        let lbl = raw_label.unwrap_or("");
+        if let Some(rest) = lbl.strip_prefix("P-cluster Temperature ") {
+            return (ThermalCategory::Cpu, format!("CPU P-Cluster {rest}"));
+        }
+        if let Some(rest) = lbl.strip_prefix("E-cluster Temperature ") {
+            return (ThermalCategory::Cpu, format!("CPU E-Cluster {rest}"));
+        }
+        if lbl.contains("cluster") || lbl.contains("CPU") {
+            return (ThermalCategory::Cpu, lbl.to_owned());
+        }
+        if lbl.starts_with("GPU") {
+            return (ThermalCategory::Gpu, lbl.to_owned());
+        }
+        if lbl.contains("Storage") || lbl.contains("NAND") {
+            return (ThermalCategory::Storage, "NAND Flash Storage".into());
+        }
+        if lbl == "Battery Hotspot" {
+            return (ThermalCategory::Power, "Battery".into());
+        }
+        if lbl == "Charger" {
+            return (ThermalCategory::Power, "Charger IC".into());
+        }
+        if lbl.contains("USB-C") || lbl.contains("Power") || lbl.contains("PMU") {
+            return (ThermalCategory::Power, lbl.to_owned());
+        }
+        return (
+            ThermalCategory::System,
+            if lbl.is_empty() {
+                format!("SMC Sensor {idx}")
+            } else {
+                lbl.to_owned()
+            },
+        );
+    }
+    if chip_low.contains("apple_pmp") {
+        return (ThermalCategory::Cpu, "SoC Die Hotspot".into());
+    }
+    if chip_low.contains("macsmc_battery") {
+        return (ThermalCategory::Power, "Battery".into());
+    }
     if chip_low.contains("k10temp") || chip_low.contains("coretemp") || chip_low.contains("zenpower")
     {
         let label = match raw_label {
@@ -1481,7 +1875,11 @@ fn classify_thermal(chip_low: &str, raw_label: Option<&str>, idx: usize) -> (The
     if chip_low == "acpitz" {
         return (ThermalCategory::System, format!("ACPI Thermal Zone {idx}"));
     }
-    if chip_low.contains("gigabyte") || chip_low.contains("asus") || chip_low.contains("nct") || chip_low.contains("it87") {
+    if chip_low.contains("gigabyte")
+        || chip_low.contains("asus")
+        || chip_low.contains("nct")
+        || chip_low.contains("it87")
+    {
         let label = raw_label
             .map(|l| format!("Board {l}"))
             .unwrap_or_else(|| format!("Motherboard Sensor {idx}"));
@@ -1494,6 +1892,424 @@ fn classify_thermal(chip_low: &str, raw_label: Option<&str>, idx: usize) -> (The
         .map(|l| l.to_owned())
         .unwrap_or_else(|| format!("{chip_low} Temp {idx}"));
     (ThermalCategory::System, label)
+}
+
+// ── Aurora Silicon AGX, NVMe Filtering, Hwmon & Memory Compression Helpers ───
+
+struct AgxStats {
+    util_device_pct: Option<f32>,
+    util_renderer_pct: Option<f32>,
+    util_tiler_pct: Option<f32>,
+    busy_ns: Option<u64>,
+    achieved_freq_hz: Option<u64>,
+    pstate: Option<u32>,
+    power_mw: Option<f32>,
+    temp_c: Option<f32>,
+}
+
+fn read_agx_stats(dev_dir: &Path) -> Option<AgxStats> {
+    let txt = fs::read_to_string(dev_dir.join("agx_stats")).ok()?;
+    Some(parse_agx_stats_str(&txt))
+}
+
+fn parse_agx_stats_str(txt: &str) -> AgxStats {
+    let mut stats = AgxStats {
+        util_device_pct: None,
+        util_renderer_pct: None,
+        util_tiler_pct: None,
+        busy_ns: None,
+        achieved_freq_hz: None,
+        pstate: None,
+        power_mw: None,
+        temp_c: None,
+    };
+    for line in txt.lines() {
+        let mut it = line.split_whitespace();
+        let Some(k) = it.next() else { continue };
+        let Some(v) = it.next() else { continue };
+        match k {
+            "util_device_percent" => stats.util_device_pct = v.parse::<f32>().ok(),
+            "util_renderer_percent" => stats.util_renderer_pct = v.parse::<f32>().ok(),
+            "util_tiler_percent" => stats.util_tiler_pct = v.parse::<f32>().ok(),
+            "busy_ns" => stats.busy_ns = v.parse::<u64>().ok(),
+            "achieved_frequency_hz" => stats.achieved_freq_hz = v.parse::<u64>().ok(),
+            "pstate" => stats.pstate = v.parse::<u32>().ok(),
+            "power_mw" => stats.power_mw = v.parse::<f32>().ok().filter(|&w| w >= 0.0),
+            "temperature_raw" => {
+                stats.temp_c = v.parse::<f32>().ok().filter(|t| (5.0..130.0).contains(t));
+            }
+            _ => {}
+        }
+    }
+    stats
+}
+
+fn read_agx_gpu_memory(dev_dir: &Path) -> Option<(u64, u64)> {
+    let txt = fs::read_to_string(dev_dir.join("gpu_memory")).ok()?;
+    parse_agx_gpu_memory_str(&txt)
+}
+
+fn parse_agx_gpu_memory_str(txt: &str) -> Option<(u64, u64)> {
+    let mut limit = 0u64;
+    let mut user_committed = 0u64;
+    let mut kernel_resident = 0u64;
+    for line in txt.lines() {
+        let mut it = line.split_whitespace();
+        let Some(k) = it.next() else { continue };
+        let Some(v) = it.next().and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        match k {
+            "limit" => limit = v,
+            "user_committed" => user_committed = v,
+            "kernel_resident" => kernel_resident = v,
+            _ => {}
+        }
+    }
+    if limit > 0 {
+        Some((user_committed.saturating_add(kernel_resident), limit))
+    } else {
+        None
+    }
+}
+
+fn sample_drm_fdinfo_util(
+    prev_ns: &mut HashMap<String, u64>,
+    driver_match: &str,
+    dt: f64,
+) -> Option<f32> {
+    let mut seen_clients = std::collections::HashSet::new();
+    let mut total_render_ns = 0u64;
+    let mut found = false;
+
+    let Ok(procs) = fs::read_dir("/proc") else {
+        return None;
+    };
+    for p in procs.flatten() {
+        let fname = p.file_name();
+        let Some(pid_s) = fname.to_str() else { continue };
+        if !pid_s.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(fds) = fs::read_dir(p.path().join("fdinfo")) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            let Ok(txt) = fs::read_to_string(fd.path()) else {
+                continue;
+            };
+            if !txt.contains("drm-driver:") || !txt.contains(driver_match) {
+                continue;
+            }
+            let mut client_id = String::new();
+            let mut render_ns = 0u64;
+            for line in txt.lines() {
+                if let Some(v) = line.strip_prefix("drm-client-id:") {
+                    client_id = v.trim().to_owned();
+                } else if let Some(v) = line.strip_prefix("drm-engine-render:") {
+                    render_ns = v
+                        .trim()
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0);
+                }
+            }
+            if !client_id.is_empty() && !seen_clients.insert(client_id) {
+                continue;
+            }
+            total_render_ns = total_render_ns.saturating_add(render_ns);
+            found = true;
+        }
+    }
+
+    if !found {
+        return None;
+    }
+    let key = driver_match.to_owned();
+    let pct = prev_ns
+        .get(&key)
+        .map(|&prev| {
+            let d = total_render_ns.saturating_sub(prev) as f64;
+            ((d / (dt * 1_000_000_000.0)) * 100.0).clamp(0.0, 100.0) as f32
+        })
+        .unwrap_or(0.0);
+    prev_ns.insert(key, total_render_ns);
+    Some(pct)
+}
+
+fn read_macsmc_gpu_temp() -> Option<f32> {
+    let entries = fs::read_dir("/sys/class/hwmon").ok()?;
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let chip = fs::read_to_string(dir.join("name"))
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase();
+        if !chip.contains("macsmc_hwmon") {
+            continue;
+        }
+        let mut peak: Option<f32> = None;
+        for idx in hwmon_channel_indices(&dir, "temp") {
+            let Ok(lbl) = fs::read_to_string(dir.join(format!("temp{idx}_label"))) else {
+                continue;
+            };
+            if !lbl.trim().starts_with("GPU Tg") {
+                continue;
+            }
+            if let Ok(raw) = fs::read_to_string(dir.join(format!("temp{idx}_input")))
+                && let Ok(mc) = raw.trim().parse::<f32>()
+            {
+                let c = mc / 1000.0;
+                if (5.0..130.0).contains(&c) {
+                    peak = Some(peak.map_or(c, |p| p.max(c)));
+                }
+            }
+        }
+        if peak.is_some() {
+            return peak;
+        }
+    }
+    None
+}
+
+fn detect_apple_gpu_name(uevent: &str, cpu_model: &str) -> String {
+    for line in uevent.lines() {
+        if let Some(compat) = line.strip_prefix("OF_COMPATIBLE_0=") {
+            if let Some(soc) = compat.strip_prefix("apple,agx-") {
+                let chip = match soc {
+                    "t8103" => Some("Apple M1 GPU"),
+                    "t6000" => Some("Apple M1 Pro GPU"),
+                    "t6001" => Some("Apple M1 Max GPU"),
+                    "t6002" => Some("Apple M1 Ultra GPU"),
+                    "t8112" => Some("Apple M2 GPU"),
+                    "t6020" => Some("Apple M2 Pro GPU"),
+                    "t6021" => Some("Apple M2 Max GPU"),
+                    "t6022" => Some("Apple M2 Ultra GPU"),
+                    "t8122" => Some("Apple M3 GPU"),
+                    "t6030" => Some("Apple M3 Pro GPU"),
+                    "t6031" => Some("Apple M3 Max GPU"),
+                    "t8132" => Some("Apple M4 GPU"),
+                    "t6040" => Some("Apple M4 Pro GPU"),
+                    "t6041" => Some("Apple M4 Max GPU"),
+                    "t8140" => Some("Apple A18 Pro GPU"),
+                    _ => None,
+                };
+                if let Some(name) = chip {
+                    return name.to_owned();
+                }
+            }
+        }
+    }
+    if cpu_model.starts_with("Apple ") {
+        format!("{cpu_model} GPU")
+    } else {
+        "Apple Silicon GPU".into()
+    }
+}
+
+fn hwmon_channel_indices(dir: &Path, prefix: &str) -> Vec<usize> {
+    let mut set = std::collections::BTreeSet::new();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let fname = e.file_name();
+            let Some(s) = fname.to_str() else { continue };
+            if let Some(rest) = s.strip_prefix(prefix)
+                && let Some((num_s, suffix)) = rest.split_once('_')
+                && matches!(suffix, "input" | "average")
+                && let Ok(idx) = num_s.parse::<usize>()
+            {
+                set.insert(idx);
+            }
+        }
+    }
+    set.into_iter().collect()
+}
+
+fn read_mounted_block_sources() -> std::collections::HashSet<String> {
+    let mut set = std::collections::HashSet::new();
+    for path in ["/proc/mounts", "/proc/swaps"] {
+        if let Ok(txt) = fs::read_to_string(path) {
+            for line in txt.lines() {
+                if let Some(dev) = line.split_whitespace().next()
+                    && let Some(short) = dev.strip_prefix("/dev/")
+                {
+                    set.insert(short.to_owned());
+                }
+            }
+        }
+    }
+    set
+}
+
+fn is_auxiliary_nvme_namespace(
+    name: &str,
+    block_base: &Path,
+    capacity_bytes: u64,
+    mounted_sources: &std::collections::HashSet<String>,
+) -> bool {
+    // Only filter secondary NVMe namespaces (nvmeXnY with Y > 1) that are tiny (<= 512 MiB),
+    // have no partitions, and are not mounted or used as swap (e.g., Apple ANS2 internal
+    // firmware/NVRAM/sysconfig namespaces nvme0n2..nvme0n4).
+    let Some((_, ns_part)) = name.strip_prefix("nvme").and_then(|s| s.split_once('n')) else {
+        return false;
+    };
+    let Ok(nsid) = ns_part.parse::<u32>() else {
+        return false;
+    };
+    if nsid <= 1 || capacity_bytes > 512 * 1024 * 1024 {
+        return false;
+    }
+    if mounted_sources.contains(name) {
+        return false;
+    }
+    let part_prefix = format!("{name}p");
+    let has_partitions = fs::read_dir(block_base)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with(&part_prefix))
+        });
+    !has_partitions
+}
+
+fn parse_aurora_pagerd_json(txt: &str, info: &mut MemoryCompressionInfo) -> bool {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(txt) else {
+        return false;
+    };
+    info.pagerd_active = true;
+    info.pressure_level = val
+        .get("pressure")
+        .and_then(|v| v.as_str())
+        .unwrap_or("normal")
+        .to_owned();
+    let page_size = val
+        .get("page_size")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(16384);
+
+    if let Some(d) = val.get("daemon") {
+        info.total_grows = d.get("total_grows").and_then(|v| v.as_u64()).unwrap_or(0);
+        info.total_shrinks = d.get("total_shrinks").and_then(|v| v.as_u64()).unwrap_or(0);
+    }
+    if let Some(psi) = val.get("psi")
+        && psi.get("available").and_then(|v| v.as_bool()).unwrap_or(false)
+    {
+        info.psi_some_avg10 = psi
+            .get("some_avg10")
+            .and_then(|v| v.as_f64())
+            .map(|x| x as f32);
+        info.psi_full_avg10 = psi
+            .get("full_avg10")
+            .and_then(|v| v.as_f64())
+            .map(|x| x as f32);
+    }
+    if let Some(zs) = val.get("zswap") {
+        info.zswap_enabled = zs.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+        info.compressor = zs
+            .get("compressor")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_owned();
+        info.max_pool_percent = zs
+            .get("max_pool_percent")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u32;
+        info.compressed_pool_bytes = zs
+            .get("pool_total_size")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let stored_pages = zs.get("stored_pages").and_then(|v| v.as_u64()).unwrap_or(0);
+        info.uncompressed_bytes = stored_pages.saturating_mul(page_size);
+        let wb_pages = zs
+            .get("written_back_pages")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        info.written_back_bytes = wb_pages.saturating_mul(page_size);
+    }
+    if let Some(disk) = val.get("disk") {
+        info.dynamic_swap_cap_bytes =
+            disk.get("cap_bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+        info.dynamic_swap_encrypted = disk
+            .get("encrypted")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+    }
+    if let Some(ms) = val.get("managed_swap") {
+        info.dynamic_swap_count = ms.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        info.dynamic_swap_total_bytes =
+            ms.get("total_bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+        info.dynamic_swap_used_bytes =
+            ms.get("used_bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+    }
+    true
+}
+
+fn sample_memory_compression() -> MemoryCompressionInfo {
+    let mut info = MemoryCompressionInfo::default();
+
+    // 1. Primary source on Aurora Silicon: `/run/aurora-pagerd/status.json`
+    if let Ok(txt) = fs::read_to_string("/run/aurora-pagerd/status.json") {
+        parse_aurora_pagerd_json(&txt, &mut info);
+    }
+
+    // 2. Universal Linux fallback / supplement from sysfs zswap, /proc/meminfo, and PSI.
+    if !info.pagerd_active {
+        let enabled = fs::read_to_string("/sys/module/zswap/parameters/enabled")
+            .unwrap_or_default()
+            .trim()
+            .eq_ignore_ascii_case("Y");
+        info.zswap_enabled = enabled;
+        if enabled {
+            info.compressor = fs::read_to_string("/sys/module/zswap/parameters/compressor")
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            info.max_pool_percent =
+                fs::read_to_string("/sys/module/zswap/parameters/max_pool_percent")
+                    .ok()
+                    .and_then(|s| s.trim().parse().ok())
+                    .unwrap_or(0);
+        }
+        if let Ok(psi) = fs::read_to_string("/proc/pressure/memory") {
+            for line in psi.lines() {
+                let avg10 = line.split_whitespace().find_map(|tok| {
+                    tok.strip_prefix("avg10=").and_then(|v| v.parse::<f32>().ok())
+                });
+                if line.starts_with("some ") {
+                    info.psi_some_avg10 = avg10;
+                } else if line.starts_with("full ") {
+                    info.psi_full_avg10 = avg10;
+                }
+            }
+        }
+    }
+
+    if let Ok(mem) = fs::read_to_string("/proc/meminfo") {
+        for line in mem.lines() {
+            if let Some(rest) = line.strip_prefix("Zswap:")
+                && let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok())
+            {
+                let bytes = kb * 1024;
+                if bytes > info.compressed_pool_bytes {
+                    info.compressed_pool_bytes = bytes;
+                }
+            } else if let Some(rest) = line.strip_prefix("Zswapped:")
+                && let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok())
+            {
+                let bytes = kb * 1024;
+                if bytes > info.uncompressed_bytes {
+                    info.uncompressed_bytes = bytes;
+                }
+            }
+        }
+    }
+
+    info
 }
 
 fn sample_fans(gpus: &[GpuDevice]) -> Vec<FanChannel> {
@@ -1693,7 +2509,10 @@ pub fn mock_hardware_snapshot() -> (HardwareSnapshot, HardwareHistory) {
             name: "NVIDIA GeForce RTX 5070".into(),
             vendor: "NVIDIA".into(),
             driver: "nvidia 620.85.02".into(),
+            unified_memory: false,
             util_pct: 38.0,
+            tiler_pct: None,
+            renderer_pct: None,
             mem_util_pct: 29.0,
             vram_used_bytes: 3_680_000_000,
             vram_total_bytes: 12_820_000_000,
@@ -1703,13 +2522,17 @@ pub fn mock_hardware_snapshot() -> (HardwareSnapshot, HardwareHistory) {
             fan_pct: Some(36),
             core_clock_mhz: Some(2415),
             mem_clock_mhz: Some(7001),
+            pstate: None,
         },
         GpuDevice {
             id: "drm-card0".into(),
             name: "AMD Radeon Integrated Graphics".into(),
             vendor: "AMD".into(),
             driver: "amdgpu".into(),
+            unified_memory: false,
             util_pct: 6.0,
+            tiler_pct: None,
+            renderer_pct: None,
             mem_util_pct: 22.0,
             vram_used_bytes: 118_000_000,
             vram_total_bytes: 536_870_912,
@@ -1719,6 +2542,7 @@ pub fn mock_hardware_snapshot() -> (HardwareSnapshot, HardwareHistory) {
             fan_pct: None,
             core_clock_mhz: Some(600),
             mem_clock_mhz: None,
+            pstate: None,
         },
     ];
 
@@ -2031,7 +2855,9 @@ pub fn mock_hardware_snapshot() -> (HardwareSnapshot, HardwareHistory) {
             rapl_restricted: false,
             battery: None,
             thermals,
+            thermal_pressure: None,
             fans,
+            mem_compression: MemoryCompressionInfo::default(),
         },
         history,
     )
@@ -2051,5 +2877,144 @@ mod tests {
         assert!(s2.cpu.logical_cores >= 1);
         assert_eq!(s2.cpu.per_core_pct.len(), s2.cpu.logical_cores);
         assert!(!s2.total_power_watts.is_nan());
+    }
+
+    #[test]
+    fn apple_agx_name_and_stats_parse() {
+        let uevent = "DRIVER=drm_aurora\nOF_NAME=gpu\nOF_COMPATIBLE_0=apple,agx-t8140\n";
+        assert_eq!(
+            detect_apple_gpu_name(uevent, "Apple MacBook Neo"),
+            "Apple A18 Pro GPU"
+        );
+        assert_eq!(
+            detect_apple_gpu_name("OF_COMPATIBLE_0=apple,agx-t6041\n", ""),
+            "Apple M4 Max GPU"
+        );
+
+        let stats = parse_agx_stats_str(
+            "util_device_percent 42\nutil_renderer_percent 38\nutil_tiler_percent 11\nbusy_ns 1234567890\nachieved_frequency_hz 1100000000\npstate 4\npower_mw 1850\ntemperature_raw 0\n",
+        );
+        assert_eq!(stats.util_device_pct, Some(42.0));
+        assert_eq!(stats.util_renderer_pct, Some(38.0));
+        assert_eq!(stats.util_tiler_pct, Some(11.0));
+        assert_eq!(stats.busy_ns, Some(1_234_567_890));
+        assert_eq!(stats.achieved_freq_hz, Some(1_100_000_000));
+        assert_eq!(stats.pstate, Some(4));
+        assert_eq!(stats.power_mw, Some(1850.0));
+        assert_eq!(stats.temp_c, None);
+
+        let mem = parse_agx_gpu_memory_str(
+            "limit 6860607488\nuser_committed 1167425536\nkernel_resident 464961536\n",
+        );
+        assert_eq!(mem, Some((1_167_425_536 + 464_961_536, 6_860_607_488)));
+    }
+
+    #[test]
+    fn auxiliary_nvme_namespace_filtering() {
+        let mounted = std::collections::HashSet::new();
+        let nonexistent = Path::new("/nonexistent/sys/block/nvme0n2");
+        assert!(!is_auxiliary_nvme_namespace(
+            "nvme0n1",
+            nonexistent,
+            250_000_000_000,
+            &mounted
+        ));
+        assert!(is_auxiliary_nvme_namespace(
+            "nvme0n2",
+            nonexistent,
+            8 * 1024 * 1024,
+            &mounted
+        ));
+        assert!(is_auxiliary_nvme_namespace(
+            "nvme0n4",
+            nonexistent,
+            128 * 1024 * 1024,
+            &mounted
+        ));
+        assert!(!is_auxiliary_nvme_namespace(
+            "nvme0n2",
+            nonexistent,
+            4 * 1024 * 1024 * 1024,
+            &mounted
+        ));
+        let mut mounted_ns = std::collections::HashSet::new();
+        mounted_ns.insert("nvme0n2".into());
+        assert!(!is_auxiliary_nvme_namespace(
+            "nvme0n2",
+            nonexistent,
+            8 * 1024 * 1024,
+            &mounted_ns
+        ));
+    }
+
+    #[test]
+    fn thermal_classification_organizes_apple_and_pc_sensors() {
+        assert_eq!(
+            classify_thermal("macsmc_hwmon", Some("P-cluster Temperature 1"), 1),
+            (ThermalCategory::Cpu, "CPU P-Cluster 1".into())
+        );
+        assert_eq!(
+            classify_thermal("macsmc_hwmon", Some("E-cluster Temperature 2"), 2),
+            (ThermalCategory::Cpu, "CPU E-Cluster 2".into())
+        );
+        assert_eq!(
+            classify_thermal("apple_pmp", Some("PMP aggregate die hotspot"), 1),
+            (ThermalCategory::Cpu, "SoC Die Hotspot".into())
+        );
+        assert_eq!(
+            classify_thermal("macsmc_hwmon", Some("Storage (NAND)"), 3),
+            (ThermalCategory::Storage, "NAND Flash Storage".into())
+        );
+        assert_eq!(
+            classify_thermal("macsmc_hwmon", Some("Battery Hotspot"), 4),
+            (ThermalCategory::Power, "Battery".into())
+        );
+        assert_eq!(
+            classify_thermal("macsmc_hwmon", Some("Charger"), 5),
+            (ThermalCategory::Power, "Charger IC".into())
+        );
+        assert_eq!(
+            classify_thermal("macsmc_hwmon", Some("Wi-Fi Module"), 6),
+            (ThermalCategory::System, "Wi-Fi Module".into())
+        );
+    }
+
+    #[test]
+    fn aurora_pagerd_json_parses_zswap_and_dynamic_swap() {
+        let json = r#"{
+            "pressure": "elevated",
+            "page_size": 16384,
+            "daemon": { "total_grows": 2, "total_shrinks": 1 },
+            "psi": { "available": true, "some_avg10": 1.25, "full_avg10": 0.15 },
+            "zswap": {
+                "enabled": true,
+                "compressor": "wkdm",
+                "max_pool_percent": 50,
+                "pool_total_size": 524288000,
+                "stored_pages": 96000,
+                "written_back_pages": 256
+            },
+            "disk": { "cap_bytes": 10178968576, "encrypted": true },
+            "managed_swap": { "count": 1, "total_bytes": 1073741824, "used_bytes": 268435456 }
+        }"#;
+        let mut info = MemoryCompressionInfo::default();
+        assert!(parse_aurora_pagerd_json(json, &mut info));
+        assert!(info.pagerd_active);
+        assert_eq!(info.pressure_level, "elevated");
+        assert!(info.zswap_enabled);
+        assert_eq!(info.compressor, "wkdm");
+        assert_eq!(info.max_pool_percent, 50);
+        assert_eq!(info.compressed_pool_bytes, 524_288_000);
+        assert_eq!(info.uncompressed_bytes, 96_000 * 16_384);
+        assert_eq!(info.written_back_bytes, 256 * 16_384);
+        assert_eq!(info.dynamic_swap_cap_bytes, 10_178_968_576);
+        assert!(info.dynamic_swap_encrypted);
+        assert_eq!(info.dynamic_swap_count, 1);
+        assert_eq!(info.dynamic_swap_total_bytes, 1_073_741_824);
+        assert_eq!(info.dynamic_swap_used_bytes, 268_435_456);
+        assert_eq!(info.total_grows, 2);
+        assert_eq!(info.total_shrinks, 1);
+        assert_eq!(info.psi_some_avg10, Some(1.25));
+        assert_eq!(info.psi_full_avg10, Some(0.15));
     }
 }

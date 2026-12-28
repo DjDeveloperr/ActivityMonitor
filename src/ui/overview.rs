@@ -13,7 +13,7 @@ pub fn view(s: &ActivityApp, t: Theme) -> El {
     let canvas_bg = if t.dark {
         Color::srgba(0x0E0E_10FF)
     } else {
-        Color::WHITE
+        Color::srgba(0xF5F5_F7FF)
     };
 
     let snap = &s.snapshot;
@@ -98,6 +98,23 @@ pub fn view(s: &ActivityApp, t: Theme) -> El {
     } else {
         t.green
     };
+    let mc = &hw.mem_compression;
+    let mem_secondary = if mc.compressed_pool_bytes > 0 {
+        format!(
+            "Compressed {} · Swap {}",
+            format_bytes(mc.compressed_pool_bytes),
+            format_bytes(snap.swap_used)
+        )
+    } else if mc.pagerd_active && snap.swap_used == 0 {
+        if !mc.compressor.is_empty() {
+            format!("zswap ({}) · Dynamic Swap", mc.compressor)
+        } else {
+            "Dynamic Swap Ready".into()
+        }
+    } else {
+        format!("Swap {}", format_bytes(snap.swap_used))
+    };
+
     let mem_ring = hero_gauge_cell(
         "ov-ring-mem",
         "Memory",
@@ -108,7 +125,7 @@ pub fn view(s: &ActivityApp, t: Theme) -> El {
             short_gb(snap.mem_used),
             short_gb(snap.mem_total)
         ),
-        format!("Swap {}", format_bytes(snap.swap_used)),
+        mem_secondary,
         charts::gauge_ring(snap.mem_pressure_pct, 0.0, mem_col, mem_col, 8.5, t),
         t,
     )
@@ -118,7 +135,8 @@ pub fn view(s: &ActivityApp, t: Theme) -> El {
         let gid = g.id.clone();
         let detail_1 = if g.vram_total_bytes > 0 {
             format!(
-                "{} / {}",
+                "{}{} / {}",
+                if g.unified_memory { "Unified " } else { "" },
                 short_gb(g.vram_used_bytes),
                 short_gb(g.vram_total_bytes)
             )
@@ -129,11 +147,16 @@ pub fn view(s: &ActivityApp, t: Theme) -> El {
             Some(tc) => format!("{} · {tc:.0}°C", short_gpu(&g.name)),
             None => short_gpu(&g.name).to_owned(),
         };
+        let util_label = if g.util_pct > 0.05 && g.util_pct < 10.0 {
+            format!("{:.1}%", g.util_pct)
+        } else {
+            format!("{:.0}%", g.util_pct)
+        };
         hero_gauge_cell(
             "ov-ring-gpu",
             "Graphics",
             "UTIL",
-            format!("{:.0}%", g.util_pct),
+            util_label,
             detail_1,
             detail_2,
             charts::gauge_ring(g.util_pct, 0.0, t.indigo, t.indigo, 8.5, t),
@@ -154,14 +177,14 @@ pub fn view(s: &ActivityApp, t: Theme) -> El {
     };
 
     let rings_surface_bg = if t.dark {
-        Color::WHITE.alpha(0.028)
+        Color::srgba(0x1717_1AFF)
     } else {
-        Color::srgba(0xF7F7_F9FF)
+        Color::WHITE
     };
     let rings_border = if t.dark {
-        Color::WHITE.alpha(0.075)
+        Color::WHITE.alpha(0.08)
     } else {
-        Color::BLACK.alpha(0.065)
+        Color::BLACK.alpha(0.07)
     };
 
     let hero_panel = col()
@@ -353,12 +376,37 @@ fn unified_telemetry_strip(s: &ActivityApp, t: Theme) -> El {
                 "ov-strip-power",
                 t.orange,
                 "POWER DRAW",
-                if hw.total_power_watts >= 0.5 {
+                if hw.total_power_watts >= 0.2 {
                     format!("{:.1} W", hw.total_power_watts)
                 } else {
                     "AC Power".into()
                 },
-                format!("{} rails measured", hw.power_rails.len()),
+                if let Some(bat) = &hw.battery {
+                    if bat.on_ac {
+                        format!("AC · {:.0}% {}", bat.pct, bat.status)
+                    } else if let Some(mins) = bat.time_to_empty_mins {
+                        let h = mins / 60;
+                        let m = mins % 60;
+                        format!("Battery · {h}h {m:02}m left")
+                    } else {
+                        format!("Battery · {:.0}%", bat.pct)
+                    }
+                } else {
+                    let doms = hw
+                        .power_rails
+                        .iter()
+                        .filter(|r| {
+                            r.name != "Total System Power"
+                                && r.name != "AC Input Power"
+                                && !r.name.starts_with("Battery ")
+                        })
+                        .count();
+                    if doms == 1 {
+                        "1 domain measured".into()
+                    } else {
+                        format!("{doms} domains measured")
+                    }
+                },
                 t,
             )
             .on_press(|s: &mut ActivityApp| s.select_page(Page::Power)),
@@ -498,11 +546,28 @@ fn active_apps_section(s: &ActivityApp, t: Theme) -> El {
                 .child(label("PID", theme::CAPTION, t.text3)),
         );
 
+    let card_bg = if t.dark {
+        Color::srgba(0x1717_1AFF)
+    } else {
+        Color::WHITE
+    };
+    let card_border = if t.dark {
+        Color::WHITE.alpha(0.08)
+    } else {
+        Color::BLACK.alpha(0.07)
+    };
+
     let mut list = col()
         .w_full()
+        .px(6.0)
+        .py(6.0)
         .gap(2.0)
+        .radius(14.0)
+        .continuous_corners()
+        .fill(card_bg)
+        .border(t.hair, card_border)
         .child(col_hdr)
-        .child(inset_divider(0.0, t));
+        .child(inset_divider(6.0, t));
 
     for (i, &idx) in fg.iter().enumerate() {
         let p = &s.processes[idx];
@@ -586,19 +651,32 @@ fn app_row(p: &ProcessInfo, idx: usize, selected: bool, t: Theme) -> El {
                         })
                         .child(ic(sym, 12.0, if selected { Color::WHITE } else { tint })),
                 )
-                .child(
-                    label_trunc(
-                        &p.name,
-                        if selected {
-                            theme::BODY_STRONG
-                        } else {
-                            theme::BODY
-                        },
-                        primary,
-                    )
-                    .grow(1.0)
-                    .shrink(),
-                ),
+                .child({
+                    let mut name_col = row()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(7.0)
+                        .center_y()
+                        .child(label_trunc(
+                            &p.name,
+                            if selected {
+                                theme::BODY_STRONG
+                            } else {
+                                theme::BODY
+                            },
+                            primary,
+                        ));
+                    if let Some(detail) = &p.detail {
+                        name_col = name_col.child(
+                            label_trunc(detail, theme::CAPTION, subtle)
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0),
+                        );
+                    }
+                    name_col
+                }),
         )
         .child(
             row().w(78.0).justify_end().child(label(

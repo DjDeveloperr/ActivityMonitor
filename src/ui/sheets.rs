@@ -179,11 +179,22 @@ pub fn inspector_sheet(p: &ProcessInfo, t: Theme) -> El {
                 ),
         );
 
-    let content = col()
+    let mut content = col()
         .w_full()
         .gap(14.0)
         .child(header)
-        .child(divider_subtle(t))
+        .child(divider_subtle(t));
+
+    if !p.extra_info.is_empty() {
+        let extra_rows: Vec<El> = p
+            .extra_info
+            .iter()
+            .map(|(k, v)| kv(k, v.clone(), t))
+            .collect();
+        content = content.child(grouped_card("insp-extra", extra_rows, t));
+    }
+
+    content = content
         .child(metrics_card)
         .child(mem_io_card)
         .child(cmd_card)

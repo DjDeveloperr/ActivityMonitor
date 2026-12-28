@@ -12,7 +12,7 @@ pub fn view(s: &ActivityApp, t: Theme) -> El {
     let canvas_bg = if t.dark {
         Color::srgba(0x0E0E_10FF)
     } else {
-        Color::WHITE
+        Color::srgba(0xF5F5_F7FF)
     };
 
     let body = match &s.perf_device {
@@ -123,43 +123,34 @@ fn cpu_pane(s: &ActivityApp, t: Theme) -> El {
         t,
     );
 
-    let cache_str = if cpu.l3_cache_kb >= 1024 {
-        format!("{} MB", cpu.l3_cache_kb / 1024)
+    let mut spec_rows = vec![
+        ("Processes", format_commas(snap.process_count as u64)),
+        ("Threads", format_commas(snap.total_threads as u64)),
+        (
+            "Load Average",
+            format!(
+                "{:.2}  ·  {:.2}  ·  {:.2}",
+                snap.load_avg[0], snap.load_avg[1], snap.load_avg[2]
+            ),
+        ),
+    ];
+    if cpu.max_ghz > 0.1 {
+        spec_rows.push(("Max Boost Clock", format!("{:.2} GHz", cpu.max_ghz)));
+    }
+    if cpu.l3_cache_kb >= 1024 {
+        spec_rows.push(("L3 Cache", format!("{} MB", cpu.l3_cache_kb / 1024)));
     } else if cpu.l3_cache_kb > 0 {
-        format!("{} KB", cpu.l3_cache_kb)
-    } else {
-        "—".into()
-    };
-    let max_str = if cpu.max_ghz > 0.1 {
-        format!("{:.2} GHz", cpu.max_ghz)
-    } else {
-        "—".into()
-    };
-
-    let specs = spec_table(
-        vec![
-            ("Processes", format_commas(snap.process_count as u64)),
-            ("Threads", format_commas(snap.total_threads as u64)),
-            (
-                "Load Average",
-                format!(
-                    "{:.2}  ·  {:.2}  ·  {:.2}",
-                    snap.load_avg[0], snap.load_avg[1], snap.load_avg[2]
-                ),
-            ),
-            ("Max Boost Clock", max_str),
-            ("L3 Cache", cache_str),
-            (
-                "Context Switches",
-                format!("{} / s", format_commas(cpu.context_switches_ps.round() as u64)),
-            ),
-            (
-                "Interrupts",
-                format!("{} / s", format_commas(cpu.interrupts_ps.round() as u64)),
-            ),
-        ],
-        t,
-    );
+        spec_rows.push(("L3 Cache", format!("{} KB", cpu.l3_cache_kb)));
+    }
+    spec_rows.push((
+        "Context Switches",
+        format!("{} / s", format_commas(cpu.context_switches_ps.round() as u64)),
+    ));
+    spec_rows.push((
+        "Interrupts",
+        format!("{} / s", format_commas(cpu.interrupts_ps.round() as u64)),
+    ));
+    let specs = spec_table(spec_rows, t);
 
     col()
         .w_full()
@@ -174,14 +165,14 @@ fn logical_cores_grid(s: &ActivityApp, t: Theme) -> El {
     let n = s.hw_history.per_core.len();
     let cols_per_row = if n > 16 { 6 } else if n > 8 { 4 } else { 2 };
     let well_bg = if t.dark {
-        Color::WHITE.alpha(0.025)
+        Color::srgba(0x1717_1AFF)
     } else {
-        Color::srgba(0xF7F7_F9FF)
+        Color::WHITE
     };
     let well_border = if t.dark {
-        Color::WHITE.alpha(0.065)
+        Color::WHITE.alpha(0.08)
     } else {
-        Color::BLACK.alpha(0.065)
+        Color::BLACK.alpha(0.07)
     };
 
     let mut grid = col().w_full().gap(8.0);
@@ -258,20 +249,37 @@ fn logical_cores_grid(s: &ActivityApp, t: Theme) -> El {
 
 fn memory_pane(s: &ActivityApp, t: Theme) -> El {
     let snap = &s.snapshot;
-    let col_m = if snap.mem_pressure_pct >= 82.0 {
+    let mc = &s.hw.mem_compression;
+    let col_m = if snap.mem_pressure_pct >= 82.0 || mc.pressure_level == "critical" {
         t.red
-    } else if snap.mem_pressure_pct >= 62.0 {
+    } else if snap.mem_pressure_pct >= 62.0 || mc.pressure_level == "warning" {
         t.orange
     } else {
         t.green
     };
 
-    let header = pane_header(
-        "Memory",
-        &format!("{} Physical RAM", format_bytes(snap.mem_total)),
-        None,
-        t,
-    );
+    let pressure_pill = if mc.pagerd_active {
+        let label_txt = match mc.pressure_level.as_str() {
+            "critical" => "Pressure: Critical",
+            "warning" | "elevated" => "Pressure: Elevated",
+            _ => "Pressure: Normal",
+        };
+        Some(pill_badge(label_txt, col_m, 0.15))
+    } else {
+        None
+    };
+
+    let subtitle = if mc.zswap_enabled && !mc.compressor.is_empty() {
+        format!(
+            "{} Physical RAM  ·  {} compression",
+            format_bytes(snap.mem_total),
+            mc.compressor.to_uppercase()
+        )
+    } else {
+        format!("{} Physical RAM", format_bytes(snap.mem_total))
+    };
+
+    let header = pane_header("Memory", &subtitle, pressure_pill, t);
 
     let chart = oscilloscope_panel(
         "MEMORY PRESSURE",
@@ -285,47 +293,156 @@ fn memory_pane(s: &ActivityApp, t: Theme) -> El {
         t,
     );
 
+    let compressed_bytes = mc.compressed_pool_bytes.max(snap.mem_zswap);
+    let uncompressed_bytes = mc.uncompressed_bytes.max(snap.mem_zswapped);
+    let compressed_kpi = if mc.zswap_enabled || compressed_bytes > 0 {
+        let val = if compressed_bytes > 0 && uncompressed_bytes > compressed_bytes {
+            let ratio = uncompressed_bytes as f64 / compressed_bytes as f64;
+            format!("{} ({ratio:.1}×)", format_bytes(compressed_bytes))
+        } else {
+            format_bytes(compressed_bytes)
+        };
+        ("COMPRESSED", val, Some(t.orange))
+    } else {
+        ("CACHED", format_bytes(snap.mem_cached), None)
+    };
+
+    let swap_kpi_val = if mc.pagerd_active && snap.swap_total == 0 && mc.dynamic_swap_total_bytes == 0
+    {
+        "Dynamic (Idle)".into()
+    } else if snap.swap_used > 0 || mc.dynamic_swap_used_bytes > 0 {
+        let used = snap.swap_used.max(mc.dynamic_swap_used_bytes);
+        format_bytes(used)
+    } else {
+        "0 B".into()
+    };
+
     let kpis = kpi_strip(
         vec![
             ("IN USE", format_bytes(snap.mem_used), Some(col_m)),
             ("AVAILABLE", format_bytes(snap.mem_available), None),
-            ("CACHED", format_bytes(snap.mem_cached), None),
-            ("SWAP USED", format_bytes(snap.swap_used), None),
+            compressed_kpi,
+            ("SWAP", swap_kpi_val, None),
         ],
         t,
     );
 
     let total = snap.mem_total.max(1) as f32;
-    let bar = stacked_composition_bar(
-        "Memory Composition",
-        vec![
-            ("App Memory", snap.mem_app as f32 / total, t.blue, format_bytes(snap.mem_app)),
-            ("Wired / Slab", snap.mem_slab as f32 / total, t.indigo, format_bytes(snap.mem_slab)),
-            ("Page Cache", snap.mem_cached as f32 / total, t.teal, format_bytes(snap.mem_cached)),
-            (
-                "Free",
-                snap.mem_available.saturating_sub(snap.mem_cached) as f32 / total,
-                if t.dark {
-                    Color::WHITE.alpha(0.14)
-                } else {
-                    Color::BLACK.alpha(0.10)
-                },
-                format_bytes(snap.mem_available),
-            ),
-        ],
-        t,
-    );
+    let mut comp_segments = vec![
+        (
+            "App Memory",
+            snap.mem_app as f32 / total,
+            t.blue,
+            format_bytes(snap.mem_app),
+        ),
+        (
+            "Wired / Slab",
+            snap.mem_slab as f32 / total,
+            t.indigo,
+            format_bytes(snap.mem_slab),
+        ),
+    ];
+    if compressed_bytes > 0 {
+        comp_segments.push((
+            "Compressed",
+            compressed_bytes as f32 / total,
+            t.orange,
+            format_bytes(compressed_bytes),
+        ));
+    }
+    comp_segments.push((
+        "Page Cache",
+        snap.mem_cached as f32 / total,
+        t.teal,
+        format_bytes(snap.mem_cached),
+    ));
+    comp_segments.push((
+        "Free",
+        snap.mem_available.saturating_sub(snap.mem_cached) as f32 / total,
+        if t.dark {
+            Color::WHITE.alpha(0.14)
+        } else {
+            Color::BLACK.alpha(0.10)
+        },
+        format_bytes(snap.mem_available),
+    ));
 
-    let specs = spec_table(
-        vec![
-            ("Physical Memory", format_bytes(snap.mem_total)),
-            ("App Memory", format_bytes(snap.mem_app)),
-            ("Kernel Slab / Wired", format_bytes(snap.mem_slab)),
-            ("Buffers", format_bytes(snap.mem_buffers)),
-            ("Swap Total", format_bytes(snap.swap_total)),
-        ],
-        t,
-    );
+    let bar = stacked_composition_bar("Memory Composition", comp_segments, t);
+
+    let mut spec_rows = vec![
+        ("Physical Memory", format_bytes(snap.mem_total)),
+        ("App Memory", format_bytes(snap.mem_app)),
+        ("Kernel Slab / Wired", format_bytes(snap.mem_slab)),
+        ("Cached Files", format_bytes(snap.mem_cached)),
+        ("Buffers", format_bytes(snap.mem_buffers)),
+    ];
+
+    if mc.zswap_enabled || compressed_bytes > 0 {
+        let engine = if mc.compressor.is_empty() {
+            "zswap".to_owned()
+        } else if mc.max_pool_percent > 0 {
+            format!("zswap ({}, max {}% pool)", mc.compressor, mc.max_pool_percent)
+        } else {
+            format!("zswap ({})", mc.compressor)
+        };
+        spec_rows.push(("Compression Engine", engine));
+        if compressed_bytes > 0 {
+            let detail = if uncompressed_bytes > compressed_bytes {
+                let ratio = uncompressed_bytes as f64 / compressed_bytes as f64;
+                format!(
+                    "{} stored ({} uncompressed · {ratio:.1}×)",
+                    format_bytes(compressed_bytes),
+                    format_bytes(uncompressed_bytes)
+                )
+            } else {
+                format_bytes(compressed_bytes)
+            };
+            spec_rows.push(("Compressed Pool", detail));
+        }
+    }
+
+    if mc.pagerd_active {
+        let swap_desc = if mc.dynamic_swap_count > 0 {
+            format!(
+                "{} / {} ({} active {}, cap {})",
+                format_bytes(mc.dynamic_swap_used_bytes.max(snap.swap_used)),
+                format_bytes(mc.dynamic_swap_total_bytes.max(snap.swap_total)),
+                mc.dynamic_swap_count,
+                if mc.dynamic_swap_count == 1 {
+                    "swapfile"
+                } else {
+                    "swapfiles"
+                },
+                format_bytes(mc.dynamic_swap_cap_bytes),
+            )
+        } else if mc.dynamic_swap_cap_bytes > 0 {
+            format!(
+                "Idle (on-demand up to {})",
+                format_bytes(mc.dynamic_swap_cap_bytes)
+            )
+        } else {
+            "Idle (on-demand)".into()
+        };
+        spec_rows.push(("Dynamic Swap (aurora-pagerd)", swap_desc));
+    } else if snap.swap_total > 0 {
+        spec_rows.push((
+            "Swap",
+            format!(
+                "{} / {}",
+                format_bytes(snap.swap_used),
+                format_bytes(snap.swap_total)
+            ),
+        ));
+    }
+
+    if let (Some(some10), Some(full10)) = (mc.psi_some_avg10, mc.psi_full_avg10) {
+        spec_rows.push((
+            "Memory PSI (10s)",
+            format!("some {some10:.2}%  ·  full {full10:.2}%"),
+        ));
+    }
+
+    let specs = spec_table(spec_rows, t);
 
     col()
         .w_full()
@@ -363,46 +480,63 @@ fn gpu_pane(s: &ActivityApp, g: &GpuDevice, t: Theme) -> El {
         t,
     );
 
-    let chart = oscilloscope_panel(
-        "3D / COMPUTE UTILIZATION",
-        &format!(
-            "Core {:.0}%   VRAM {} / {}",
-            g.util_pct,
+    let util_str = if g.util_pct > 0.05 && g.util_pct < 10.0 {
+        format!("{:.1}%", g.util_pct)
+    } else {
+        format!("{:.0}%", g.util_pct)
+    };
+    let mem_label = if g.unified_memory { "Unified" } else { "VRAM" };
+    let chart_legend = if g.vram_total_bytes > 0 {
+        format!(
+            "Active {util_str}   {mem_label} {} / {}",
             format_bytes(g.vram_used_bytes),
             format_bytes(g.vram_total_bytes)
-        ),
+        )
+    } else {
+        format!("Active {util_str}")
+    };
+
+    let chart = oscilloscope_panel(
+        "3D / COMPUTE UTILIZATION",
+        &chart_legend,
         charts::pressure_area_chart(&hist, 100.0, t.indigo, t),
         214.0,
         t,
     );
 
-    let kpis = kpi_strip(
-        vec![
-            ("UTILIZATION", format!("{:.0}%", g.util_pct), Some(t.indigo)),
-            (
-                "POWER DRAW",
-                g.power_watts
-                    .map(|w| format!("{w:.1} W"))
-                    .unwrap_or_else(|| "—".into()),
-                None,
-            ),
-            (
-                "GRAPHICS CLOCK",
-                g.core_clock_mhz
-                    .map(|m| format!("{m} MHz"))
-                    .unwrap_or_else(|| "—".into()),
-                None,
-            ),
-            (
-                "TEMPERATURE",
-                g.temp_c
-                    .map(|c| format!("{c:.1} °C"))
-                    .unwrap_or_else(|| "—".into()),
-                None,
-            ),
-        ],
-        t,
-    );
+    // Build KPIs dynamically from metrics actually exposed by this GPU (no empty `—` cells).
+    let mut kpi_items = vec![("UTILIZATION", util_str, Some(t.indigo))];
+    if g.vram_total_bytes > 0 {
+        kpi_items.push((
+            if g.unified_memory {
+                "GPU MEMORY"
+            } else {
+                "VRAM USED"
+            },
+            format_bytes(g.vram_used_bytes),
+            None,
+        ));
+    }
+    if let Some(m) = g.core_clock_mhz {
+        kpi_items.push(("GRAPHICS CLOCK", format!("{m} MHz"), None));
+    } else if let Some(ps) = g.pstate {
+        kpi_items.push((
+            "POWER STATE",
+            if ps == 0 {
+                "P0 (Idle)".into()
+            } else {
+                format!("P{ps}")
+            },
+            None,
+        ));
+    }
+    if let Some(w) = g.power_watts {
+        kpi_items.push(("POWER DRAW", format!("{w:.1} W"), None));
+    }
+    if let Some(c) = g.temp_c {
+        kpi_items.push(("TEMPERATURE", format!("{c:.1} °C"), None));
+    }
+    let kpis = kpi_strip(kpi_items, t);
 
     let mut out = col().w_full().gap(20.0).child(header).child(chart).child(kpis);
 
@@ -410,11 +544,15 @@ fn gpu_pane(s: &ActivityApp, g: &GpuDevice, t: Theme) -> El {
         let frac = (g.vram_used_bytes as f32 / g.vram_total_bytes as f32).clamp(0.0, 1.0);
         let free = g.vram_total_bytes.saturating_sub(g.vram_used_bytes);
         out = out.child(stacked_composition_bar(
-            "Dedicated Video Memory (VRAM)",
+            if g.unified_memory {
+                "Unified GPU Memory Budget"
+            } else {
+                "Dedicated Video Memory (VRAM)"
+            },
             vec![
-                ("Allocated", frac, t.indigo, format_bytes(g.vram_used_bytes)),
+                ("Committed", frac, t.indigo, format_bytes(g.vram_used_bytes)),
                 (
-                    "Free",
+                    "Available",
                     (1.0 - frac).max(0.0),
                     if t.dark {
                         Color::WHITE.alpha(0.14)
@@ -428,31 +566,42 @@ fn gpu_pane(s: &ActivityApp, g: &GpuDevice, t: Theme) -> El {
         ));
     }
 
-    let specs = spec_table(
-        vec![
-            ("Memory Controller", format!("{:.0}%", g.mem_util_pct)),
-            (
-                "Memory Clock",
-                g.mem_clock_mhz
-                    .map(|m| format!("{m} MHz"))
-                    .unwrap_or_else(|| "—".into()),
-            ),
-            (
-                "Power Limit",
-                g.power_limit_watts
-                    .map(|w| format!("{w:.0} W"))
-                    .unwrap_or_else(|| "—".into()),
-            ),
-            (
-                "Fan Speed",
-                g.fan_pct
-                    .map(|p| if p == 0 { "0% (Zero RPM)".into() } else { format!("{p}%") })
-                    .unwrap_or_else(|| "—".into()),
-            ),
-            ("Driver", g.driver.clone()),
-        ],
-        t,
-    );
+    let mut spec_rows: Vec<(&'static str, String)> = Vec::new();
+    if g.vram_total_bytes > 0 {
+        spec_rows.push((
+            if g.unified_memory {
+                "Memory Budget Used"
+            } else {
+                "Memory Controller"
+            },
+            format!("{:.1}%", g.mem_util_pct),
+        ));
+    }
+    if let (Some(tiler), Some(rend)) = (g.tiler_pct, g.renderer_pct) {
+        spec_rows.push((
+            "Pipeline Activity",
+            format!("Renderer {rend:.0}%  ·  Tiler {tiler:.0}%"),
+        ));
+    }
+    if let Some(m) = g.mem_clock_mhz {
+        spec_rows.push(("Memory Clock", format!("{m} MHz")));
+    }
+    if let Some(w) = g.power_limit_watts {
+        spec_rows.push(("Power Limit", format!("{w:.0} W")));
+    }
+    if let Some(p) = g.fan_pct {
+        spec_rows.push((
+            "Fan Speed",
+            if p == 0 {
+                "0% (Zero RPM)".into()
+            } else {
+                format!("{p}%")
+            },
+        ));
+    }
+    spec_rows.push(("Vendor", g.vendor.clone()));
+    spec_rows.push(("Driver", g.driver.clone()));
+    let specs = spec_table(spec_rows, t);
 
     out.child(specs)
 }
@@ -608,24 +757,24 @@ fn pane_header(title: &str, subtitle: &str, right: Option<El>, t: Theme) -> El {
 
 fn oscilloscope_panel(title: &str, legend: &str, chart: El, height: f32, t: Theme) -> El {
     let bg = if t.dark {
-        Color::srgba(0x1313_16FF)
+        Color::srgba(0x1717_1AFF)
     } else {
-        Color::srgba(0xF7F7_FAFF)
+        Color::WHITE
     };
     let border = if t.dark {
-        Color::WHITE.alpha(0.075)
+        Color::WHITE.alpha(0.08)
     } else {
-        Color::BLACK.alpha(0.065)
+        Color::BLACK.alpha(0.07)
     };
 
     col()
         .w_full()
         .h(height)
-        .radius(13.0)
+        .radius(14.0)
         .continuous_corners()
         .fill(bg)
         .border(t.hair, border)
-        .clip_rounded(13.0)
+        .clip_rounded(14.0)
         .child(
             row()
                 .w_full()
@@ -724,23 +873,23 @@ fn stacked_composition_bar(
 
 fn spec_table(items: Vec<(&'static str, String)>, t: Theme) -> El {
     let bg = if t.dark {
-        Color::WHITE.alpha(0.026)
+        Color::srgba(0x1717_1AFF)
     } else {
-        Color::srgba(0xF7F7_F9FF)
+        Color::WHITE
     };
     let border = if t.dark {
-        Color::WHITE.alpha(0.07)
+        Color::WHITE.alpha(0.08)
     } else {
-        Color::BLACK.alpha(0.06)
+        Color::BLACK.alpha(0.07)
     };
 
     let mut c = col()
         .w_full()
-        .radius(12.0)
+        .radius(14.0)
         .continuous_corners()
         .fill(bg)
         .border(t.hair, border)
-        .clip_rounded(12.0);
+        .clip_rounded(14.0);
 
     let total = items.len();
     for (i, (k, v)) in items.into_iter().enumerate() {

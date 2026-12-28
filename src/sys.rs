@@ -40,6 +40,8 @@ pub struct ProcessInfo {
     pub open_sockets: u32,
     pub energy_impact: f32,
     pub kind: ProcessKind,
+    pub detail: Option<String>,
+    pub extra_info: Vec<(String, String)>,
 }
 
 impl ProcessInfo {
@@ -78,6 +80,8 @@ pub struct SystemSnapshot {
     pub mem_buffers: u64,
     pub mem_slab: u64,
     pub mem_app: u64,
+    pub mem_zswap: u64,
+    pub mem_zswapped: u64,
     pub swap_total: u64,
     pub swap_used: u64,
     pub mem_pressure_pct: f32,
@@ -373,6 +377,8 @@ impl TelemetryCollector {
         self.prev_proc_ticks = next_ticks;
         self.prev_proc_io = next_io;
 
+        apply_process_annotations(&mut processes);
+
         snap.process_count = processes.len();
         snap.total_threads = total_threads;
 
@@ -486,6 +492,8 @@ impl TelemetryCollector {
                 open_sockets,
                 energy_impact,
                 kind,
+                detail: None,
+                extra_info: Vec::new(),
             },
             total_ticks,
             raw_io,
@@ -608,6 +616,8 @@ fn parse_meminfo(txt: &str, snap: &mut SystemSnapshot) {
     let buffers = *kv.get("Buffers").unwrap_or(&0);
     let cached = *kv.get("Cached").unwrap_or(&0) + *kv.get("SReclaimable").unwrap_or(&0);
     let slab = *kv.get("Slab").unwrap_or(&0);
+    let zswap = *kv.get("Zswap").unwrap_or(&0);
+    let zswapped = *kv.get("Zswapped").unwrap_or(&0);
     let swap_total = *kv.get("SwapTotal").unwrap_or(&0);
     let swap_free = *kv.get("SwapFree").unwrap_or(&0);
     let swap_used = swap_total.saturating_sub(swap_free);
@@ -632,6 +642,8 @@ fn parse_meminfo(txt: &str, snap: &mut SystemSnapshot) {
     snap.mem_buffers = buffers;
     snap.mem_slab = slab;
     snap.mem_app = app;
+    snap.mem_zswap = zswap;
+    snap.mem_zswapped = zswapped;
     snap.swap_total = swap_total;
     snap.swap_used = swap_used;
     snap.mem_pressure_pct = (base_pressure + swap_penalty).clamp(0.0, 100.0) as f32;
@@ -813,6 +825,25 @@ fn read_cpu_temp_celsius() -> Option<f32> {
                 .unwrap_or_default()
                 .trim()
                 .to_lowercase();
+            if name.contains("macsmc_hwmon") {
+                let mut best: Option<f32> = None;
+                for idx in 1..=12 {
+                    let lbl = fs::read_to_string(p.join(format!("temp{idx}_label")))
+                        .unwrap_or_default();
+                    if lbl.contains("cluster")
+                        && let Ok(t) = fs::read_to_string(p.join(format!("temp{idx}_input")))
+                        && let Ok(mc) = t.trim().parse::<f32>()
+                    {
+                        let c = mc / 1000.0;
+                        if (10.0..120.0).contains(&c) {
+                            best = Some(best.map_or(c, |b| b.max(c)));
+                        }
+                    }
+                }
+                if best.is_some() {
+                    return best;
+                }
+            }
             if let Ok(t) = fs::read_to_string(p.join("temp1_input"))
                 && let Ok(mc) = t.trim().parse::<f32>()
             {
@@ -821,6 +852,7 @@ fn read_cpu_temp_celsius() -> Option<f32> {
                     if name.contains("k10temp")
                         || name.contains("coretemp")
                         || name.contains("zenpower")
+                        || name.contains("apple_pmp")
                         || name.contains("apple")
                         || name.contains("soc")
                     {
@@ -1048,6 +1080,8 @@ pub fn mock_sample_and_history() -> (TelemetrySample, HistoryBuffers) {
             open_sockets: 38,
             energy_impact: 22.8,
             kind: ProcessKind::App,
+            detail: None,
+            extra_info: Vec::new(),
         },
         ProcessInfo {
             pid: 9412,
@@ -1071,6 +1105,8 @@ pub fn mock_sample_and_history() -> (TelemetrySample, HistoryBuffers) {
             open_sockets: 0,
             energy_impact: 58.6,
             kind: ProcessKind::Terminal,
+            detail: None,
+            extra_info: Vec::new(),
         },
         ProcessInfo {
             pid: 612,
@@ -1094,6 +1130,8 @@ pub fn mock_sample_and_history() -> (TelemetrySample, HistoryBuffers) {
             open_sockets: 52,
             energy_impact: 8.2,
             kind: ProcessKind::App,
+            detail: None,
+            extra_info: Vec::new(),
         },
         ProcessInfo {
             pid: 4218,
@@ -1117,6 +1155,8 @@ pub fn mock_sample_and_history() -> (TelemetrySample, HistoryBuffers) {
             open_sockets: 14,
             energy_impact: 4.9,
             kind: ProcessKind::App,
+            detail: None,
+            extra_info: Vec::new(),
         },
         ProcessInfo {
             pid: 5109,
@@ -1140,6 +1180,8 @@ pub fn mock_sample_and_history() -> (TelemetrySample, HistoryBuffers) {
             open_sockets: 4,
             energy_impact: 1.3,
             kind: ProcessKind::App,
+            detail: None,
+            extra_info: Vec::new(),
         },
         ProcessInfo {
             pid: 8820,
@@ -1163,6 +1205,8 @@ pub fn mock_sample_and_history() -> (TelemetrySample, HistoryBuffers) {
             open_sockets: 6,
             energy_impact: 5.1,
             kind: ProcessKind::Terminal,
+            detail: None,
+            extra_info: Vec::new(),
         },
         ProcessInfo {
             pid: 2204,
@@ -1186,6 +1230,8 @@ pub fn mock_sample_and_history() -> (TelemetrySample, HistoryBuffers) {
             open_sockets: 19,
             energy_impact: 2.1,
             kind: ProcessKind::App,
+            detail: None,
+            extra_info: Vec::new(),
         },
         ProcessInfo {
             pid: 3102,
@@ -1209,6 +1255,8 @@ pub fn mock_sample_and_history() -> (TelemetrySample, HistoryBuffers) {
             open_sockets: 2,
             energy_impact: 1.6,
             kind: ProcessKind::Terminal,
+            detail: None,
+            extra_info: Vec::new(),
         },
         ProcessInfo {
             pid: 1184,
@@ -1232,6 +1280,8 @@ pub fn mock_sample_and_history() -> (TelemetrySample, HistoryBuffers) {
             open_sockets: 11,
             energy_impact: 0.9,
             kind: ProcessKind::Daemon,
+            detail: None,
+            extra_info: Vec::new(),
         },
         ProcessInfo {
             pid: 1490,
@@ -1255,6 +1305,8 @@ pub fn mock_sample_and_history() -> (TelemetrySample, HistoryBuffers) {
             open_sockets: 5,
             energy_impact: 0.3,
             kind: ProcessKind::Daemon,
+            detail: None,
+            extra_info: Vec::new(),
         },
         ProcessInfo {
             pid: 1482,
@@ -1278,6 +1330,8 @@ pub fn mock_sample_and_history() -> (TelemetrySample, HistoryBuffers) {
             open_sockets: 2,
             energy_impact: 0.1,
             kind: ProcessKind::Daemon,
+            detail: None,
+            extra_info: Vec::new(),
         },
         ProcessInfo {
             pid: 412,
@@ -1301,6 +1355,8 @@ pub fn mock_sample_and_history() -> (TelemetrySample, HistoryBuffers) {
             open_sockets: 8,
             energy_impact: 0.4,
             kind: ProcessKind::Daemon,
+            detail: None,
+            extra_info: Vec::new(),
         },
     ];
 
@@ -1323,6 +1379,8 @@ pub fn mock_sample_and_history() -> (TelemetrySample, HistoryBuffers) {
         mem_buffers: 612_000_000,
         mem_slab: 1_420_000_000,
         mem_app: 13_400_000_000,
+        mem_zswap: 0,
+        mem_zswapped: 0,
         swap_total: 8 * 1024 * 1024 * 1024,
         swap_used: 248_000_000,
         mem_pressure_pct: 43.2,
@@ -1398,6 +1456,298 @@ pub fn mock_sample_and_history() -> (TelemetrySample, HistoryBuffers) {
     )
 }
 
+// ── Process Annotations (Cirrus Web Content & Open Runtime Protocol) ─────────
+
+#[derive(Debug, Default)]
+struct AnnotationEntry {
+    pid: Option<i32>,
+    webkit_process_id: Option<u64>,
+    cmdline_contains: Option<String>,
+    label: Option<String>,
+    detail: Option<String>,
+    url: Option<String>,
+    title: Option<String>,
+    tabs: Option<u32>,
+    audible: bool,
+    private: bool,
+    extra: Vec<(String, String)>,
+}
+
+#[derive(Debug, Default)]
+struct AnnotationBundle {
+    owner_pid: Option<i32>,
+    app: Option<String>,
+    entries: Vec<AnnotationEntry>,
+}
+
+fn has_ancestor(pid: i32, ancestor: i32, ppid_map: &HashMap<i32, i32>) -> bool {
+    let mut cur = pid;
+    for _ in 0..16 {
+        if cur == ancestor {
+            return true;
+        }
+        let Some(&parent) = ppid_map.get(&cur) else {
+            return false;
+        };
+        if parent <= 1 || parent == cur {
+            return false;
+        }
+        cur = parent;
+    }
+    false
+}
+
+fn extract_webkit_process_id(cmdline: &str) -> Option<u64> {
+    let mut tokens = cmdline.split_whitespace();
+    while let Some(tok) = tokens.next() {
+        if tok.ends_with("WebKitWebProcess") {
+            return tokens.next().and_then(|s| s.parse::<u64>().ok());
+        }
+    }
+    None
+}
+
+fn parse_annotation_bundle(txt: &str) -> Option<AnnotationBundle> {
+    let val = serde_json::from_str::<serde_json::Value>(txt).ok()?;
+    let owner_pid = val
+        .get("owner_pid")
+        .and_then(|v| v.as_i64())
+        .map(|v| v as i32);
+    let app = val
+        .get("app")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_owned());
+    let mut entries = Vec::new();
+    if let Some(arr) = val.get("processes").and_then(|v| v.as_array()) {
+        for item in arr {
+            let mut extra = Vec::new();
+            if let Some(obj) = item.get("extra").and_then(|v| v.as_object()) {
+                for (k, v) in obj {
+                    if let Some(s) = v.as_str() {
+                        extra.push((k.clone(), s.to_owned()));
+                    } else {
+                        extra.push((k.clone(), v.to_string()));
+                    }
+                }
+            }
+            entries.push(AnnotationEntry {
+                pid: item.get("pid").and_then(|v| v.as_i64()).map(|v| v as i32),
+                webkit_process_id: item.get("webkit_process_id").and_then(|v| v.as_u64()),
+                cmdline_contains: item
+                    .get("cmdline_contains")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_owned()),
+                label: item
+                    .get("label")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_owned()),
+                detail: item
+                    .get("detail")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_owned()),
+                url: item
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_owned()),
+                title: item
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_owned()),
+                tabs: item
+                    .get("tabs")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as u32),
+                audible: item
+                    .get("audible")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                private: item
+                    .get("private")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                extra,
+            });
+        }
+    }
+    Some(AnnotationBundle {
+        owner_pid,
+        app,
+        entries,
+    })
+}
+
+fn load_runtime_annotations() -> Vec<AnnotationBundle> {
+    let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") else {
+        return Vec::new();
+    };
+    let mut bundles = Vec::new();
+    let dir = Path::new(&runtime_dir).join("activity-monitor/processes");
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.extension().is_some_and(|x| x == "json")
+                && let Ok(txt) = fs::read_to_string(&p)
+                && let Some(b) = parse_annotation_bundle(&txt)
+            {
+                bundles.push(b);
+            }
+        }
+    }
+    let cirrus_legacy = Path::new(&runtime_dir).join("cirrus/processes.json");
+    if let Ok(txt) = fs::read_to_string(&cirrus_legacy)
+        && let Some(b) = parse_annotation_bundle(&txt)
+    {
+        bundles.push(b);
+    }
+    bundles
+}
+
+fn apply_bundles(processes: &mut [ProcessInfo], bundles: &[AnnotationBundle]) {
+    let ppid_map: HashMap<i32, i32> = processes.iter().map(|p| (p.pid, p.ppid)).collect();
+    let live_pids: std::collections::HashSet<i32> = processes.iter().map(|p| p.pid).collect();
+
+    // 1. Zero-config clean naming for Cirrus and its WebKit subprocesses.
+    let mut cirrus_pids = Vec::new();
+    for p in processes.iter_mut() {
+        let exe_base = p
+            .cmdline
+            .split_whitespace()
+            .next()
+            .and_then(|s| s.rsplit('/').next())
+            .unwrap_or("");
+        if exe_base == "cirrus" {
+            cirrus_pids.push(p.pid);
+            p.name = "Cirrus".into();
+            p.kind = ProcessKind::App;
+        }
+    }
+
+    if !cirrus_pids.is_empty() {
+        for p in processes.iter_mut() {
+            let is_cirrus_child = cirrus_pids
+                .iter()
+                .any(|&cp| p.pid != cp && has_ancestor(p.pid, cp, &ppid_map));
+            if !is_cirrus_child {
+                continue;
+            }
+            if p.name.starts_with("WebKitWebProces")
+                || (p.cmdline.contains("WebKitWebProcess") && p.name != "bwrap")
+            {
+                p.name = "Cirrus Web Content".into();
+                p.kind = ProcessKind::App;
+                if let Some(wpid) = extract_webkit_process_id(&p.cmdline) {
+                    p.extra_info.push(("WebKit Process ID".into(), wpid.to_string()));
+                }
+            } else if p.name.starts_with("WebKitNetworkPr")
+                || p.cmdline.contains("WebKitNetworkProcess")
+            {
+                p.name = "Cirrus Networking".into();
+                p.kind = ProcessKind::App;
+            } else if p.name.starts_with("WebKitGPUProces")
+                || p.cmdline.contains("WebKitGPUProcess")
+            {
+                p.name = "Cirrus Graphics".into();
+                p.kind = ProcessKind::App;
+            }
+        }
+    }
+
+    // 2. Apply external runtime JSON annotations (e.g., Cirrus reporting live tab URLs/titles).
+    for bundle in bundles {
+        if let Some(owner) = bundle.owner_pid
+            && !live_pids.contains(&owner)
+        {
+            continue;
+        }
+        for entry in &bundle.entries {
+            for p in processes.iter_mut() {
+                // Skip bwrap wrapper shims when matching WebKitWebProcess so the real renderer gets the label.
+                if p.name == "bwrap" && entry.pid.is_none() {
+                    continue;
+                }
+                let matched = if let Some(target_pid) = entry.pid {
+                    p.pid == target_pid
+                } else {
+                    let owner_ok = bundle
+                        .owner_pid
+                        .is_none_or(|o| has_ancestor(p.pid, o, &ppid_map));
+                    if !owner_ok {
+                        false
+                    } else if let Some(wpid) = entry.webkit_process_id {
+                        extract_webkit_process_id(&p.cmdline) == Some(wpid)
+                    } else if let Some(needle) = entry.cmdline_contains.as_deref() {
+                        !needle.is_empty() && p.cmdline.contains(needle)
+                    } else {
+                        false
+                    }
+                };
+                if !matched {
+                    continue;
+                }
+
+                let app_prefix = bundle.app.as_deref().unwrap_or("Cirrus");
+                if entry.private {
+                    p.name = format!("Private Browsing — {app_prefix}");
+                    p.detail = Some("Private Tab".into());
+                    p.extra_info.push(("Privacy".into(), "Private Browsing".into()));
+                } else {
+                    if let Some(lbl) = &entry.label
+                        && !lbl.is_empty()
+                    {
+                        p.name = lbl.clone();
+                    }
+                    let mut detail_parts = Vec::new();
+                    if let Some(d) = &entry.detail
+                        && !d.is_empty()
+                    {
+                        detail_parts.push(d.clone());
+                    } else if let Some(t) = &entry.title
+                        && !t.is_empty()
+                    {
+                        detail_parts.push(t.clone());
+                    }
+                    if entry.audible {
+                        detail_parts.push("Playing Audio".into());
+                    }
+                    if let Some(n) = entry.tabs
+                        && n > 1
+                    {
+                        detail_parts.push(format!("{n} tabs"));
+                    }
+                    if !detail_parts.is_empty() {
+                        p.detail = Some(detail_parts.join(" · "));
+                    }
+                    if let Some(title) = &entry.title
+                        && !title.is_empty()
+                    {
+                        p.extra_info.push(("Page Title".into(), title.clone()));
+                    }
+                    if let Some(url) = &entry.url
+                        && !url.is_empty()
+                    {
+                        p.extra_info.push(("URL".into(), url.clone()));
+                    }
+                    if let Some(tabs) = entry.tabs {
+                        p.extra_info.push(("Open Tabs".into(), tabs.to_string()));
+                    }
+                    if entry.audible {
+                        p.extra_info.push(("Audio".into(), "Playing".into()));
+                    }
+                }
+                for (k, v) in &entry.extra {
+                    p.extra_info.push((k.clone(), v.clone()));
+                }
+                p.kind = ProcessKind::App;
+            }
+        }
+    }
+}
+
+fn apply_process_annotations(processes: &mut [ProcessInfo]) {
+    let bundles = load_runtime_annotations();
+    apply_bundles(processes, &bundles);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1437,6 +1787,118 @@ mod tests {
         assert_eq!(s.mem_total, 16_000_000 * 1024);
         assert_eq!(s.mem_used, 8_000_000 * 1024);
         assert!((s.mem_pressure_pct - 50.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn cirrus_annotations_match_through_bwrap_by_webkit_process_id() {
+        let mut procs = vec![
+            ProcessInfo {
+                pid: 100,
+                ppid: 1,
+                name: "main".into(),
+                cmdline: "/home/dj/.local/bin/cirrus".into(),
+                user: "dj".into(),
+                uid: 1000,
+                state: 'S',
+                cpu_pct: 1.0,
+                cpu_time_secs: 1.0,
+                threads: 8,
+                rss_bytes: 100,
+                shared_bytes: 0,
+                virt_bytes: 0,
+                disk_read_bytes: 0,
+                disk_write_bytes: 0,
+                disk_read_rate: 0.0,
+                disk_write_rate: 0.0,
+                open_fds: 10,
+                open_sockets: 2,
+                energy_impact: 1.0,
+                kind: ProcessKind::Daemon,
+                detail: None,
+                extra_info: Vec::new(),
+            },
+            ProcessInfo {
+                pid: 101,
+                ppid: 100,
+                name: "bwrap".into(),
+                cmdline: "/usr/bin/bwrap --args 95 -- /usr/libexec/WebKitWebProcess 24 183".into(),
+                user: "dj".into(),
+                uid: 1000,
+                state: 'S',
+                cpu_pct: 0.0,
+                cpu_time_secs: 0.0,
+                threads: 1,
+                rss_bytes: 10,
+                shared_bytes: 0,
+                virt_bytes: 0,
+                disk_read_bytes: 0,
+                disk_write_bytes: 0,
+                disk_read_rate: 0.0,
+                disk_write_rate: 0.0,
+                open_fds: 2,
+                open_sockets: 0,
+                energy_impact: 0.0,
+                kind: ProcessKind::Daemon,
+                detail: None,
+                extra_info: Vec::new(),
+            },
+            ProcessInfo {
+                pid: 102,
+                ppid: 101,
+                name: "WebKitWebProces".into(),
+                cmdline: "/usr/libexec/webkitgtk-6.0/WebKitWebProcess 24 183".into(),
+                user: "dj".into(),
+                uid: 1000,
+                state: 'R',
+                cpu_pct: 12.0,
+                cpu_time_secs: 20.0,
+                threads: 14,
+                rss_bytes: 250_000_000,
+                shared_bytes: 0,
+                virt_bytes: 0,
+                disk_read_bytes: 0,
+                disk_write_bytes: 0,
+                disk_read_rate: 0.0,
+                disk_write_rate: 0.0,
+                open_fds: 32,
+                open_sockets: 4,
+                energy_impact: 10.2,
+                kind: ProcessKind::App,
+                detail: None,
+                extra_info: Vec::new(),
+            },
+        ];
+
+        let bundle = parse_annotation_bundle(
+            r#"{
+                "owner_pid": 100,
+                "app": "Cirrus",
+                "processes": [
+                    {
+                        "webkit_process_id": 24,
+                        "label": "github.com — Cirrus Web Content",
+                        "title": "DjDeveloperr/ActivityMonitor",
+                        "url": "https://github.com/DjDeveloperr/ActivityMonitor",
+                        "tabs": 2,
+                        "audible": true
+                    }
+                ]
+            }"#,
+        )
+        .expect("valid annotation json");
+
+        apply_bundles(&mut procs, &[bundle]);
+        assert_eq!(procs[0].name, "Cirrus");
+        assert_eq!(procs[1].name, "bwrap");
+        assert_eq!(procs[2].name, "github.com — Cirrus Web Content");
+        assert_eq!(
+            procs[2].detail.as_deref(),
+            Some("DjDeveloperr/ActivityMonitor · Playing Audio · 2 tabs")
+        );
+        assert!(procs[2]
+            .extra_info
+            .iter()
+            .any(|(k, v)| k == "URL" && v == "https://github.com/DjDeveloperr/ActivityMonitor"));
     }
 
     #[test]

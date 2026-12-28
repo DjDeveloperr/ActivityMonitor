@@ -145,13 +145,18 @@ pub fn view(s: &ActivityApp, t: Theme) -> El {
         let dev = PerfDevice::Gpu(g.id.clone());
         let active = s.page == Page::Performance && s.perf_device == dev;
         let short = short_gpu(&g.name);
+        let util_badge = if g.util_pct > 0.0 && g.util_pct < 10.0 {
+            format!("{:.1}%", g.util_pct)
+        } else {
+            format!("{:.0}%", g.util_pct)
+        };
         nav = nav.child(
             nav_row(
                 &format!("nav-dev-gpu-{idx}"),
                 &icons::ACTIVITY,
                 t.indigo,
                 short,
-                format!("{:.0}%", g.util_pct),
+                util_badge,
                 active,
                 t,
             )

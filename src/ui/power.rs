@@ -1,35 +1,108 @@
-//! Sculpted Power & Thermals page: Editorial power/thermal KPIs, Apple stacked subsystem power bar,
-//! silky live trend graphs, tactile PWM fan control, and inset-grouped thermal sensor table.
+//! Apple-crafted Power & Thermals page: Hero Power Draw oscilloscope with rolling avg/peak &
+//! power delivery, Thermal Profile + Top Energy Consumers, conditional PWM fan control, and
+//! subsystem-grouped Thermal Sensors.
 
 use cupertino_kit::{Theme, ic, icons, inset_divider, label, label_trunc, pill_badge, theme};
 use rune::{Color, Cursor, El, ScrollSpec, TextStyle, col, el, row};
 
-use crate::hw::{FanChannel, FanMode, PowerCategory, PowerRail, ThermalCategory, ThermalSensor};
+use crate::hw::{
+    BatteryDetails, FanChannel, FanMode, PowerCategory, PowerRail, ThermalCategory, ThermalSensor,
+};
 use crate::state::ActivityApp;
+use crate::sys::{ProcessInfo, ProcessKind};
 use crate::ui::charts;
 
 pub fn view(s: &ActivityApp, t: Theme) -> El {
     let canvas_bg = if t.dark {
         Color::srgba(0x0E0E_10FF)
     } else {
-        Color::WHITE
+        Color::srgba(0xF5F5_F7FF)
     };
     let hw = &s.hw;
 
-    let max_temp = hw
+    let soc_peak = hw
         .thermals
         .iter()
+        .filter(|x| matches!(x.category, ThermalCategory::Cpu | ThermalCategory::Gpu))
         .map(|x| x.temp_c)
         .fold(0.0f32, f32::max);
-    let (thermal_state, thermal_col) = if max_temp >= 85.0 {
-        ("Elevated", t.red)
-    } else if max_temp >= 70.0 {
-        ("Warm", t.orange)
+    let max_temp = if soc_peak > 1.0 {
+        soc_peak
     } else {
-        ("Nominal", t.green)
+        hw.thermals
+            .iter()
+            .map(|x| x.temp_c)
+            .fold(0.0f32, f32::max)
+    };
+    let (thermal_state, thermal_col) = match hw.thermal_pressure {
+        Some(0) => ("Thermal: Nominal", t.green),
+        Some(1) => ("Thermal: Moderate", t.orange),
+        Some(2) => ("Thermal: Heavy", t.orange),
+        Some(_) => ("Thermal: Critical", t.red),
+        None if max_temp >= 85.0 => ("Thermal: Elevated", t.red),
+        None if max_temp >= 70.0 => ("Thermal: Warm", t.orange),
+        None => ("Thermal: Nominal", t.green),
     };
 
-    // ── Header ───────────────────────────────────────────────────────────────
+    // ── Editorial Header ─────────────────────────────────────────────────────
+    let mut subtitle_parts = Vec::new();
+    if let Some(bat) = &hw.battery {
+        if bat.on_ac {
+            if let Some(lim) = bat.ac_limit_watts {
+                subtitle_parts.push(format!("{lim:.0} W Power Adapter"));
+            } else {
+                subtitle_parts.push("Power Adapter".into());
+            }
+        } else {
+            subtitle_parts.push("Battery Power".into());
+        }
+    } else {
+        let additive = additive_power_rails(&hw.power_rails).len();
+        if additive > 0 {
+            subtitle_parts.push(format!(
+                "{additive} power {}",
+                if additive == 1 { "domain" } else { "domains" }
+            ));
+        }
+    }
+    if !hw.thermals.is_empty() {
+        subtitle_parts.push(format!(
+            "{} thermal {}",
+            hw.thermals.len(),
+            if hw.thermals.len() == 1 {
+                "sensor"
+            } else {
+                "sensors"
+            }
+        ));
+    }
+    if !hw.fans.is_empty() {
+        subtitle_parts.push(format!(
+            "{} cooling {}",
+            hw.fans.len(),
+            if hw.fans.len() == 1 {
+                "channel"
+            } else {
+                "channels"
+            }
+        ));
+    } else {
+        subtitle_parts.push("Passive cooling".into());
+    }
+
+    let source_pill = if let Some(bat) = &hw.battery {
+        let text = if bat.on_ac {
+            format!("{:.0}% · {}", bat.pct, bat.status)
+        } else if let Some(mins) = bat.time_to_empty_mins {
+            format!("{:.0}% · {} left", bat.pct, format_duration_mins(mins))
+        } else {
+            format!("{:.0}% · On Battery", bat.pct)
+        };
+        pill_badge(text, if bat.on_ac { t.green } else { t.blue }, 0.15)
+    } else {
+        pill_badge("Desktop AC", t.text2, 0.12)
+    };
+
     let header = row()
         .w_full()
         .center_y()
@@ -39,13 +112,7 @@ pub fn view(s: &ActivityApp, t: Theme) -> El {
                 .gap(3.0)
                 .child(label("Power & Thermals", TextStyle::new(22.0, 700.0), t.text))
                 .child(label(
-                    format!(
-                        "{} power domains  ·  {} sensors  ·  {} cooling {}",
-                        hw.power_rails.len(),
-                        hw.thermals.len(),
-                        hw.fans.len(),
-                        if hw.fans.len() == 1 { "channel" } else { "channels" }
-                    ),
+                    subtitle_parts.join("  ·  "),
                     TextStyle::new(12.5, 400.0),
                     t.text3,
                 )),
@@ -54,37 +121,27 @@ pub fn view(s: &ActivityApp, t: Theme) -> El {
             row()
                 .center_y()
                 .gap(8.0)
-                .child(if let Some(bat) = &hw.battery {
-                    pill_badge(
-                        format!(
-                            "{:.0}% · {}{}",
-                            bat.pct,
-                            bat.status,
-                            bat.health_pct
-                                .map(|h| format!(" · Health {h:.0}%"))
-                                .unwrap_or_default()
-                        ),
-                        if bat.on_ac { t.green } else { t.blue },
-                        0.15,
-                    )
-                } else {
-                    pill_badge("Desktop AC", t.text2, 0.12)
-                })
+                .child(source_pill)
                 .child(pill_badge(thermal_state, thermal_col, 0.15)),
         );
 
-    // ── Unified Subsystem Power Split Panel ──────────────────────────────────
-    let power_panel = subsystem_power_panel(s, t);
+    let mut page = col()
+        .key("power-scroll")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .fill(canvas_bg)
+        .px(26.0)
+        .py(22.0)
+        .gap(18.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(header)
+        .child(power_draw_hero(s, max_temp, t));
 
-    // ── Dual Live Oscilloscopes (Power Draw + Thermal Trend) ─────────────────
-    let total_w = hw.total_power_watts;
-    let power_col = if total_w >= 220.0 {
-        t.red
-    } else if total_w >= 120.0 {
-        t.orange
-    } else {
-        t.green
-    };
+    // ── Second Row: Thermal Profile + Top Energy Consumers ───────────────────
     let cpu_peak = hw
         .thermals
         .iter()
@@ -98,318 +155,849 @@ pub fn view(s: &ActivityApp, t: Theme) -> El {
         .map(|x| x.temp_c)
         .fold(0.0f32, f32::max);
 
-    let graphs_row = row()
-        .w_full()
-        .gap(14.0)
-        .child(compact_graph_well(
-            "POWER DRAW",
-            &if total_w >= 0.2 {
-                format!("{total_w:.1} W")
-            } else {
-                "—".into()
-            },
-            charts::auto_area_chart(&s.hw_history.total_power, 40.0, power_col, t),
-            t,
-        ))
-        .child(compact_graph_well(
-            "THERMAL PROFILE",
-            &match (cpu_peak > 1.0, gpu_peak > 1.0) {
-                (true, true) => format!("CPU {cpu_peak:.0}°C  ·  GPU {gpu_peak:.0}°C"),
-                (true, false) => format!("CPU {cpu_peak:.0}°C"),
-                _ => "—".into(),
-            },
-            charts::dual_temp_chart(
-                &s.hw_history.cpu_temp,
-                &s.hw_history.gpu_temp,
-                t.orange,
-                t.indigo,
-                t,
-            ),
-            t,
-        ));
+    let has_thermal_graph = cpu_peak > 1.0
+        || gpu_peak > 1.0
+        || s.hw_history.cpu_temp.iter().any(|&v| v > 1.0)
+        || s.hw_history.gpu_temp.iter().any(|&v| v > 1.0);
 
-    // ── Cooling & Fan Control ────────────────────────────────────────────────
-    let fans_section = fans_section(&hw.fans, t);
+    let top_energy = top_energy_processes(&s.processes, 5);
 
-    // ── Thermal Sensors (Clean Inset-Grouped Table) ──────────────────────────
-    let thermals_section = thermal_table(&hw.thermals, t);
+    if has_thermal_graph || !top_energy.is_empty() {
+        let mut mid = row().w_full().gap(16.0);
+        if has_thermal_graph {
+            mid = mid.child(thermal_profile_card(s, cpu_peak, gpu_peak, t));
+        }
+        if !top_energy.is_empty() {
+            mid = mid.child(top_energy_card(&top_energy, t));
+        }
+        page = page.child(mid);
+    }
 
-    col()
-        .key("power-scroll")
-        .w_full()
-        .grow(1.0)
-        .shrink()
-        .min_h(0.0)
-        .fill(canvas_bg)
-        .px(26.0)
-        .py(22.0)
-        .gap(20.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .child(header)
-        .child(power_panel)
-        .child(graphs_row)
-        .child(fans_section)
-        .child(thermals_section)
+    // ── Cooling & Fan Control (omitted cleanly on fanless Macs) ──────────────
+    if !hw.fans.is_empty() {
+        page = page.child(fans_section(&hw.fans, t));
+    }
+
+    // ── Organized Grouped Thermal Sensors ────────────────────────────────────
+    if !hw.thermals.is_empty() {
+        page = page.child(thermal_groups_grid(&hw.thermals, t));
+    }
+
+    page
 }
 
-// ── Unified Apple-Style Stacked Subsystem Power Bar ──────────────────────────
+// ── Featured Apple-Grade Power Draw Hero Card ────────────────────────────────
 
-fn subsystem_power_panel(s: &ActivityApp, t: Theme) -> El {
+fn power_draw_hero(s: &ActivityApp, max_temp: f32, t: Theme) -> El {
     let hw = &s.hw;
-    let total = hw.total_power_watts;
-    let max_temp = hw.thermals.iter().map(|x| x.temp_c).fold(0.0f32, f32::max);
+    let total_w = hw.total_power_watts;
+    let is_laptop = hw.battery.is_some();
 
-    let bg = if t.dark {
-        Color::WHITE.alpha(0.028)
+    let (power_col, load_label) = if is_laptop {
+        if total_w >= 18.0 {
+            (t.red, "Peak Load")
+        } else if total_w >= 9.0 {
+            (t.orange, "Active Load")
+        } else if total_w >= 4.0 {
+            (t.blue, "Balanced")
+        } else {
+            (t.green, "Low Power")
+        }
+    } else if total_w >= 240.0 {
+        (t.red, "Peak Load")
+    } else if total_w >= 130.0 {
+        (t.orange, "Active Load")
     } else {
-        Color::srgba(0xF7F7_F9FF)
-    };
-    let border = if t.dark {
-        Color::WHITE.alpha(0.075)
-    } else {
-        Color::BLACK.alpha(0.065)
+        (t.green, "Efficient")
     };
 
-    let kpi_row = row()
-        .w_full()
-        .center_y()
-        .justify_between()
+    // Rolling window stats from live history (ignoring initial zero samples).
+    let valid: Vec<f32> = s
+        .hw_history
+        .total_power
+        .iter()
+        .copied()
+        .filter(|&v| v >= 0.05)
+        .collect();
+    let avg_w = if !valid.is_empty() {
+        valid.iter().sum::<f32>() / valid.len() as f32
+    } else {
+        total_w
+    };
+    let peak_w = valid
+        .iter()
+        .copied()
+        .fold(total_w, f32::max);
+    let min_w = valid
+        .iter()
+        .copied()
+        .fold(if total_w > 0.0 { total_w } else { 0.0 }, f32::min);
+
+    let (bg, border) = card_surface(t);
+
+    // Left hero watt readout
+    let hero_left = col()
+        .gap(5.0)
         .child(
             row()
                 .center_y()
-                .gap(28.0)
-                .child(
-                    col()
-                        .gap(2.0)
-                        .child(label("TOTAL SYSTEM POWER", TextStyle::new(10.0, 600.0), t.text3))
-                        .child(label(
-                            if total >= 0.2 {
-                                format!("{total:.1} W")
-                            } else {
-                                "—".into()
-                            },
-                            TextStyle::new(26.0, 700.0).features("tnum"),
-                            t.text,
-                        )),
-                )
-                .child(el().w(t.hair).h(34.0).fill(t.sep_subtle))
-                .child(
-                    col()
-                        .gap(2.0)
-                        .child(label("PEAK TEMPERATURE", TextStyle::new(10.0, 600.0), t.text3))
-                        .child(label(
-                            if max_temp > 1.0 {
-                                format!("{max_temp:.1} °C")
-                            } else {
-                                "—".into()
-                            },
-                            TextStyle::new(26.0, 700.0).features("tnum"),
-                            temp_color(max_temp, t),
-                        )),
-                ),
+                .gap(8.0)
+                .child(label(
+                    "SYSTEM POWER DRAW",
+                    TextStyle::new(10.5, 600.0),
+                    t.text3,
+                ))
+                .child(if total_w >= 0.2 {
+                    pill_badge(load_label, power_col, 0.14)
+                } else {
+                    el()
+                }),
         )
-        .child(if let Some(bat) = &hw.battery {
-            let mut parts = Vec::new();
-            if let (Some(now), Some(full)) = (bat.energy_now_wh, bat.energy_full_wh) {
-                parts.push(format!("{now:.1} / {full:.1} Wh"));
-            }
-            if let Some(c) = bat.cycles {
-                parts.push(format!("{c} cycles"));
-            }
-            if let Some(v) = bat.voltage_v {
-                parts.push(format!("{v:.2} V"));
-            }
-            col()
-                .gap(2.0)
-                .child(label("BATTERY PACK", TextStyle::new(10.0, 600.0), t.text3))
+        .child(
+            row()
+                .center_y()
+                .gap(6.0)
                 .child(label(
-                    if parts.is_empty() {
-                        format!("{:.0}% {}", bat.pct, bat.status)
+                    if total_w >= 0.1 {
+                        format!("{total_w:.1}")
                     } else {
-                        parts.join(" · ")
+                        "—".into()
                     },
-                    TextStyle::new(12.5, 500.0).features("tnum"),
-                    t.text2,
+                    TextStyle::new(36.0, 700.0).features("tnum"),
+                    t.text,
                 ))
-        } else {
-            col()
-                .gap(2.0)
-                .child(label("COOLING", TextStyle::new(10.0, 600.0), t.text3))
-                .child(label(
-                    if let Some(rpm) = hw.fans.iter().filter_map(|f| f.rpm).max() {
-                        format!("{rpm} RPM peak")
-                    } else if let Some(pct) = hw.fans.iter().filter_map(|f| f.pwm_pct).max() {
-                        format!("{pct}% fan duty")
-                    } else {
-                        "Passive / Auto".into()
-                    },
-                    TextStyle::new(13.0, 500.0).features("tnum"),
-                    t.text2,
-                ))
-        });
+                .child(
+                    el().pt(10.0).child(label(
+                        if total_w >= 0.1 { "W" } else { "" },
+                        TextStyle::new(16.0, 500.0),
+                        t.text2,
+                    )),
+                ),
+        );
 
-    let mut panel = col()
+    // Right compact live stats (Avg, Peak, Context stat)
+    let context_stat = if let Some(bat) = &hw.battery {
+        if bat.on_ac {
+            if let Some(ac_w) = bat.ac_input_watts {
+                let sub = bat
+                    .ac_limit_watts
+                    .map(|lim| format!("of {lim:.0} W max"))
+                    .unwrap_or_else(|| "USB-C / AC".into());
+                mini_hero_stat("AC INPUT", format!("{ac_w:.1} W"), Some(sub), t.text, t)
+            } else {
+                mini_hero_stat("SOC TEMP", format!("{max_temp:.1} °C"), None, temp_color(max_temp, t), t)
+            }
+        } else if let Some(mins) = bat.time_to_empty_mins {
+            mini_hero_stat(
+                "EST. RUNTIME",
+                format_duration_mins(mins),
+                Some(format!("{:.0}% remaining", bat.pct)),
+                t.blue,
+                t,
+            )
+        } else {
+            mini_hero_stat(
+                "BATTERY",
+                format!("{:.0}%", bat.pct),
+                Some(bat.status.clone()),
+                t.blue,
+                t,
+            )
+        }
+    } else {
+        mini_hero_stat(
+            "SOC TEMP",
+            if max_temp > 1.0 {
+                format!("{max_temp:.1} °C")
+            } else {
+                "—".into()
+            },
+            None,
+            temp_color(max_temp, t),
+            t,
+        )
+    };
+
+    let hero_right = row()
+        .center_y()
+        .gap(20.0)
+        .child(mini_hero_stat(
+            "60S AVERAGE",
+            if avg_w >= 0.1 {
+                format!("{avg_w:.1} W")
+            } else {
+                "—".into()
+            },
+            if min_w >= 0.1 {
+                Some(format!("Min {min_w:.1} W"))
+            } else {
+                None
+            },
+            t.text,
+            t,
+        ))
+        .child(el().w(t.hair).h(32.0).fill(t.sep_subtle))
+        .child(mini_hero_stat(
+            "60S PEAK",
+            if peak_w >= 0.1 {
+                format!("{peak_w:.1} W")
+            } else {
+                "—".into()
+            },
+            None,
+            power_col,
+            t,
+        ))
+        .child(el().w(t.hair).h(32.0).fill(t.sep_subtle))
+        .child(context_stat);
+
+    let top_row = row()
         .w_full()
-        .px(18.0)
+        .px(20.0)
+        .pt(18.0)
+        .pb(14.0)
+        .center_y()
+        .justify_between()
+        .child(hero_left)
+        .child(hero_right);
+
+    let mut card = col()
+        .key("power-hero-card")
+        .w_full()
+        .radius(16.0)
+        .continuous_corners()
+        .fill(bg)
+        .border(t.hair, border)
+        .clip_rounded(16.0)
+        .child(top_row);
+
+    // Smooth Power Draw Oscilloscope with Apple Y-axis ticks & dashed rolling average line
+    let has_power_graph =
+        total_w >= 0.1 || s.hw_history.total_power.iter().any(|&v| v >= 0.1);
+    if has_power_graph {
+        let ceiling = charts::nice_power_ceiling(&s.hw_history.total_power);
+        let half = ceiling * 0.5;
+        let well_bg = if t.dark {
+            Color::BLACK.alpha(0.22)
+        } else {
+            Color::srgba(0xF8F8_FAFF)
+        };
+
+        let y_axis = col()
+            .w(42.0)
+            .h_full()
+            .py(5.0)
+            .justify_between()
+            .child(
+                row().w_full().justify_end().child(label(
+                    format!("{ceiling:.0} W"),
+                    TextStyle::new(9.5, 500.0).features("tnum"),
+                    t.text3,
+                )),
+            )
+            .child(
+                row().w_full().justify_end().child(label(
+                    if half.fract() > 0.05 {
+                        format!("{half:.1} W")
+                    } else {
+                        format!("{half:.0} W")
+                    },
+                    TextStyle::new(9.5, 500.0).features("tnum"),
+                    t.text3,
+                )),
+            )
+            .child(
+                row().w_full().justify_end().child(label(
+                    "0 W",
+                    TextStyle::new(9.5, 500.0).features("tnum"),
+                    t.text3,
+                )),
+            );
+
+        let graph_area = col()
+            .w_full()
+            .px(18.0)
+            .pb(14.0)
+            .gap(6.0)
+            .child(
+                row()
+                    .w_full()
+                    .h(168.0)
+                    .px(10.0)
+                    .py(6.0)
+                    .gap(8.0)
+                    .radius(12.0)
+                    .continuous_corners()
+                    .fill(well_bg)
+                    .border(t.hair, t.sep_subtle)
+                    .child(
+                        el().grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .h_full()
+                            .child(charts::power_area_chart(
+                                &s.hw_history.total_power,
+                                ceiling,
+                                if avg_w >= 0.1 { Some(avg_w) } else { None },
+                                power_col,
+                                t,
+                            )),
+                    )
+                    .child(y_axis),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .px(4.0)
+                    .center_y()
+                    .justify_between()
+                    .child(label(
+                        "60s ago",
+                        TextStyle::new(10.0, 400.0).features("tnum"),
+                        t.text3,
+                    ))
+                    .child(label(
+                        format!("— —  Avg {avg_w:.1} W"),
+                        TextStyle::new(10.0, 500.0).features("tnum"),
+                        t.text3,
+                    ))
+                    .child(label(
+                        "Now",
+                        TextStyle::new(10.0, 500.0),
+                        t.text2,
+                    )),
+            );
+
+        card = card.child(graph_area);
+    }
+
+    // Bottom Power Breakdown (multi-domain desktop) OR Battery & Power Delivery strip (laptop)
+    let additive = additive_power_rails(&hw.power_rails);
+    if additive.len() >= 2 {
+        card = card
+            .child(inset_divider(0.0, t))
+            .child(subsystem_breakdown_footer(&additive, t));
+    } else if let Some(bat) = &hw.battery {
+        card = card
+            .child(inset_divider(0.0, t))
+            .child(battery_delivery_footer(bat, total_w, t));
+    }
+
+    if hw.rapl_restricted {
+        card = card
+            .child(inset_divider(0.0, t))
+            .child(row().w_full().px(20.0).py(10.0).child(label_trunc(
+                "CPU RAPL counters require read access on /sys/class/powercap/intel-rapl:0/energy_uj.",
+                theme::CAPTION,
+                t.text3,
+            )));
+    }
+
+    card
+}
+
+fn mini_hero_stat(
+    kicker: &str,
+    value: String,
+    sub: Option<String>,
+    val_col: Color,
+    t: Theme,
+) -> El {
+    let mut c = col()
+        .gap(2.0)
+        .child(label(kicker, TextStyle::new(9.5, 600.0), t.text3))
+        .child(label(
+            value,
+            TextStyle::new(17.5, 600.0).features("tnum"),
+            val_col,
+        ));
+    if let Some(s) = sub {
+        c = c.child(label(
+            s,
+            TextStyle::new(10.5, 400.0).features("tnum"),
+            t.text3,
+        ));
+    }
+    c
+}
+
+fn subsystem_breakdown_footer(rails: &[&PowerRail], t: Theme) -> El {
+    let sum: f32 = rails.iter().map(|r| r.watts).sum::<f32>().max(0.1);
+    let mut bar = row()
+        .w_full()
+        .h(9.0)
+        .gap(2.0)
+        .radius(4.5)
+        .continuous_corners()
+        .clip_rounded(4.5);
+
+    let mut legend = row().w_full().gap(18.0).center_y();
+    let mut gpu_seen = 0usize;
+    for rail in rails.iter().take(4) {
+        let color = rail_color(rail, gpu_seen, t);
+        if rail.category == PowerCategory::Gpu {
+            gpu_seen += 1;
+        }
+        let share = rail.watts / sum;
+        bar = bar.child(el().grow(share.max(0.025)).h_full().fill(color));
+        legend = legend.child(
+            row()
+                .center_y()
+                .gap(6.0)
+                .child(el().size(7.0, 7.0).radius(3.5).fill(color))
+                .child(label_trunc(
+                    short_rail_name(&rail.name),
+                    TextStyle::new(11.5, 500.0),
+                    t.text2,
+                ))
+                .child(label(
+                    format!("{:.1} W ({:.0}%)", rail.watts, share * 100.0),
+                    TextStyle::new(11.5, 600.0).features("tnum"),
+                    t.text,
+                )),
+        );
+    }
+
+    let footer_bg = if t.dark {
+        Color::BLACK.alpha(0.14)
+    } else {
+        Color::srgba(0xFAFA_FCFF)
+    };
+
+    col()
+        .w_full()
+        .px(20.0)
+        .py(14.0)
+        .gap(10.0)
+        .fill(footer_bg)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .child(label(
+                    "SUBSYSTEM BREAKDOWN",
+                    TextStyle::new(10.0, 600.0),
+                    t.text3,
+                ))
+                .child(label(
+                    format!("{sum:.1} W combined load"),
+                    TextStyle::new(11.0, 500.0).features("tnum"),
+                    t.text3,
+                )),
+        )
+        .child(bar)
+        .child(legend)
+}
+
+fn battery_delivery_footer(bat: &BatteryDetails, total_w: f32, t: Theme) -> El {
+    let footer_bg = if t.dark {
+        Color::BLACK.alpha(0.14)
+    } else {
+        Color::srgba(0xFAFA_FCFF)
+    };
+    let track_bg = if t.dark {
+        Color::WHITE.alpha(0.09)
+    } else {
+        Color::BLACK.alpha(0.08)
+    };
+
+    let bat_col = if bat.pct <= 15.0 {
+        t.red
+    } else if bat.pct <= 30.0 {
+        t.orange
+    } else {
+        t.green
+    };
+    let bat_frac = (bat.pct / 100.0).clamp(0.04, 1.0);
+
+    // Col 1: Battery Charge & Energy
+    let capacity_sub = match (bat.energy_now_wh, bat.energy_full_wh) {
+        (Some(now), Some(full)) => format!("{now:.1} / {full:.1} Wh · {}", bat.status),
+        _ => bat.status.clone(),
+    };
+    let col_bat = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(5.0)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .child(label("BATTERY CHARGE", TextStyle::new(9.5, 600.0), t.text3))
+                .child(label(
+                    format!("{:.0}%", bat.pct),
+                    TextStyle::new(12.5, 600.0).features("tnum"),
+                    t.text,
+                )),
+        )
+        .child(
+            row()
+                .w_full()
+                .h(6.0)
+                .radius(3.0)
+                .fill(track_bg)
+                .clip_rounded(3.0)
+                .child(el().grow(bat_frac).h_full().radius(3.0).fill(bat_col))
+                .child(el().grow((1.0 - bat_frac).max(0.001)).h_full()),
+        )
+        .child(label_trunc(
+            capacity_sub,
+            TextStyle::new(11.0, 400.0).features("tnum"),
+            t.text3,
+        ));
+
+    // Col 2: Power Delivery / Flow
+    let (pd_title, pd_val, pd_sub) = if bat.on_ac {
+        let val = match (bat.ac_input_watts, bat.ac_limit_watts) {
+            (Some(in_w), Some(lim)) => format!("{in_w:.1} W / {lim:.0} W"),
+            (Some(in_w), None) => format!("{in_w:.1} W"),
+            (None, Some(lim)) => format!("{lim:.0} W Adapter"),
+            (None, None) => "AC Connected".into(),
+        };
+        let sub = if bat.status.eq_ignore_ascii_case("Charging") {
+            match (bat.power_watts, bat.time_to_full_mins) {
+                (Some(cw), Some(m)) if cw > 0.2 => {
+                    format!("Charging +{cw:.1} W · {} to full", format_duration_mins(m))
+                }
+                (Some(cw), None) if cw > 0.2 => format!("Charging +{cw:.1} W"),
+                (_, Some(m)) => format!("{} until full", format_duration_mins(m)),
+                _ => "Charging battery".into(),
+            }
+        } else if total_w > 0.1 {
+            format!("System drawing {total_w:.1} W on AC")
+        } else {
+            "Battery maintained on AC".into()
+        };
+        ("POWER DELIVERY", val, sub)
+    } else {
+        let draw = bat.power_watts.filter(|&w| w > 0.1).unwrap_or(total_w);
+        let val = if draw > 0.1 {
+            format!("−{draw:.1} W")
+        } else {
+            "Discharging".into()
+        };
+        let sub = bat
+            .time_to_empty_mins
+            .map(|m| format!("Est. {} remaining at current draw", format_duration_mins(m)))
+            .unwrap_or_else(|| "Running on battery power".into());
+        ("BATTERY DRAIN", val, sub)
+    };
+    let col_pd = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(3.0)
+        .child(label(pd_title, TextStyle::new(9.5, 600.0), t.text3))
+        .child(label(
+            pd_val,
+            TextStyle::new(13.5, 600.0).features("tnum"),
+            t.text,
+        ))
+        .child(label_trunc(
+            pd_sub,
+            TextStyle::new(11.0, 400.0).features("tnum"),
+            t.text3,
+        ));
+
+    // Col 3: Pack Health & Diagnostics
+    let health_val = bat
+        .health_pct
+        .map(|h| format!("{h:.0}% Capacity"))
+        .unwrap_or_else(|| "Normal".into());
+    let mut diag = Vec::new();
+    if let Some(c) = bat.cycles {
+        diag.push(format!("{c} cycles"));
+    }
+    if let Some(v) = bat.voltage_v {
+        diag.push(format!("{v:.2} V"));
+    }
+    let col_health = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(3.0)
+        .child(label("BATTERY HEALTH", TextStyle::new(9.5, 600.0), t.text3))
+        .child(label(
+            health_val,
+            TextStyle::new(13.5, 600.0).features("tnum"),
+            t.text,
+        ))
+        .child(label_trunc(
+            if diag.is_empty() {
+                bat.name.clone()
+            } else {
+                diag.join(" · ")
+            },
+            TextStyle::new(11.0, 400.0).features("tnum"),
+            t.text3,
+        ));
+
+    row()
+        .w_full()
+        .px(20.0)
+        .py(14.0)
+        .gap(20.0)
+        .center_y()
+        .fill(footer_bg)
+        .child(col_bat)
+        .child(el().w(t.hair).h(36.0).fill(t.sep_subtle))
+        .child(col_pd)
+        .child(el().w(t.hair).h(36.0).fill(t.sep_subtle))
+        .child(col_health)
+}
+
+// ── Thermal Profile + Top Energy Consumers ───────────────────────────────────
+
+fn thermal_profile_card(s: &ActivityApp, cpu_peak: f32, gpu_peak: f32, t: Theme) -> El {
+    let (bg, border) = card_surface(t);
+    let well_bg = if t.dark {
+        Color::BLACK.alpha(0.22)
+    } else {
+        Color::srgba(0xF8F8_FAFF)
+    };
+
+    let mut legend = row().center_y().gap(12.0);
+    if cpu_peak > 1.0 {
+        legend = legend.child(
+            row()
+                .center_y()
+                .gap(5.0)
+                .child(el().size(6.5, 6.5).radius(3.25).fill(t.orange))
+                .child(label(
+                    format!("CPU {cpu_peak:.0}°C"),
+                    TextStyle::new(11.5, 600.0).features("tnum"),
+                    t.text2,
+                )),
+        );
+    }
+    if gpu_peak > 1.0 {
+        legend = legend.child(
+            row()
+                .center_y()
+                .gap(5.0)
+                .child(el().size(6.5, 6.5).radius(3.25).fill(t.indigo))
+                .child(label(
+                    format!("GPU {gpu_peak:.0}°C"),
+                    TextStyle::new(11.5, 600.0).features("tnum"),
+                    t.text2,
+                )),
+        );
+    }
+
+    let y_axis = col()
+        .w(30.0)
+        .h_full()
+        .py(4.0)
+        .justify_between()
+        .child(row().w_full().justify_end().child(label(
+            "100°",
+            TextStyle::new(9.5, 500.0).features("tnum"),
+            t.text3,
+        )))
+        .child(row().w_full().justify_end().child(label(
+            "60°",
+            TextStyle::new(9.5, 500.0).features("tnum"),
+            t.text3,
+        )))
+        .child(row().w_full().justify_end().child(label(
+            "20°",
+            TextStyle::new(9.5, 500.0).features("tnum"),
+            t.text3,
+        )));
+
+    col()
+        .key("thermal-profile-card")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .px(16.0)
         .py(16.0)
-        .gap(14.0)
+        .gap(12.0)
         .radius(14.0)
         .continuous_corners()
         .fill(bg)
         .border(t.hair, border)
-        .child(kpi_row);
-
-    if !hw.power_rails.is_empty() {
-        let sum: f32 = hw.power_rails.iter().map(|r| r.watts).sum::<f32>().max(0.1);
-        let mut bar = row()
-            .w_full()
-            .h(10.0)
-            .gap(2.0)
-            .radius(5.0)
-            .continuous_corners()
-            .clip_rounded(5.0);
-
-        let mut legend = row().w_full().gap(16.0).center_y();
-        let mut gpu_seen = 0usize;
-        for rail in hw.power_rails.iter().take(4) {
-            let color = rail_color(rail, gpu_seen, t);
-            if rail.category == PowerCategory::Gpu {
-                gpu_seen += 1;
-            }
-            let w = (rail.watts / sum).max(0.02);
-            bar = bar.child(el().grow(w).h_full().fill(color));
-            legend = legend.child(
-                row()
-                    .center_y()
-                    .gap(6.0)
-                    .child(el().size(7.0, 7.0).radius(3.5).fill(color))
-                    .child(label_trunc(
-                        short_rail_name(&rail.name),
-                        TextStyle::new(11.5, 500.0),
-                        t.text2,
-                    ))
-                    .child(label(
-                        format!("{:.1} W", rail.watts),
-                        TextStyle::new(11.5, 600.0).features("tnum"),
-                        t.text,
-                    )),
-            );
-        }
-
-        panel = panel.child(bar).child(legend);
-    }
-
-    if hw.rapl_restricted {
-        panel = panel.child(label_trunc(
-            "CPU RAPL counters require read access on /sys/class/powercap/intel-rapl:0/energy_uj.",
-            theme::CAPTION,
-            t.text3,
-        ));
-    }
-
-    panel
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .child(label("THERMAL PROFILE", TextStyle::new(10.5, 600.0), t.text3))
+                .child(legend),
+        )
+        .child(
+            row()
+                .w_full()
+                .h(148.0)
+                .px(8.0)
+                .py(6.0)
+                .gap(6.0)
+                .radius(10.0)
+                .continuous_corners()
+                .fill(well_bg)
+                .border(t.hair, t.sep_subtle)
+                .child(
+                    el().grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .h_full()
+                        .child(charts::dual_temp_chart(
+                            &s.hw_history.cpu_temp,
+                            &s.hw_history.gpu_temp,
+                            t.orange,
+                            t.indigo,
+                            t,
+                        )),
+                )
+                .child(y_axis),
+        )
 }
 
-fn compact_graph_well(title: &str, headline: &str, chart: El, t: Theme) -> El {
-    let bg = if t.dark {
-        Color::srgba(0x1313_16FF)
-    } else {
-        Color::srgba(0xF7F7_FAFF)
-    };
-    let border = if t.dark {
+fn top_energy_processes(procs: &[ProcessInfo], limit: usize) -> Vec<&ProcessInfo> {
+    let mut ranked: Vec<&ProcessInfo> = procs
+        .iter()
+        .filter(|p| p.energy_impact > 0.05 || p.cpu_pct > 0.1)
+        .collect();
+    ranked.sort_by(|a, b| b.energy_impact.total_cmp(&a.energy_impact));
+    ranked.truncate(limit);
+    ranked
+}
+
+fn top_energy_card(procs: &[&ProcessInfo], t: Theme) -> El {
+    let (bg, border) = card_surface(t);
+    let track_bg = if t.dark {
         Color::WHITE.alpha(0.075)
     } else {
         Color::BLACK.alpha(0.065)
     };
+    let max_impact = procs
+        .first()
+        .map(|p| p.energy_impact.max(10.0))
+        .unwrap_or(10.0);
+
+    let mut list = col().w_full().gap(2.0);
+    for p in procs {
+        let pid = p.pid;
+        let frac = (p.energy_impact / max_impact).clamp(0.04, 1.0);
+        let bar_col = if p.energy_impact >= 35.0 {
+            t.red
+        } else if p.energy_impact >= 12.0 {
+            t.orange
+        } else {
+            t.green
+        };
+        let (sym, tint) = match p.kind {
+            ProcessKind::App => (&icons::APP_WINDOW, t.blue),
+            ProcessKind::Terminal => (&icons::TERMINAL, t.indigo),
+            ProcessKind::Daemon => (&icons::GEAR_MINI, t.text2),
+            ProcessKind::Kernel => (&icons::CPU, t.text3),
+        };
+
+        list = list.child(
+            row()
+                .key(format!("pwr-energy-proc-{pid}"))
+                .w_full()
+                .h(28.0)
+                .px(8.0)
+                .gap(9.0)
+                .center_y()
+                .radius(6.5)
+                .continuous_corners()
+                .hover(t.hover)
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut ActivityApp| {
+                    s.selected_pid = Some(pid);
+                    s.inspector_open = true;
+                    s.dirty = true;
+                })
+                .child(
+                    el().size(17.0, 17.0)
+                        .radius(4.0)
+                        .continuous_corners()
+                        .center()
+                        .fill(tint.alpha(if t.dark { 0.16 } else { 0.11 }))
+                        .child(ic(sym, 10.5, tint)),
+                )
+                .child(
+                    label_trunc(&p.name, TextStyle::new(12.0, 500.0), t.text)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(
+                    row()
+                        .w(68.0)
+                        .h(5.0)
+                        .radius(2.5)
+                        .fill(track_bg)
+                        .clip_rounded(2.5)
+                        .child(el().grow(frac).h_full().radius(2.5).fill(bar_col))
+                        .child(el().grow((1.0 - frac).max(0.001)).h_full()),
+                )
+                .child(
+                    row().w(40.0).justify_end().child(label(
+                        format!("{:.1}", p.energy_impact),
+                        TextStyle::new(11.5, 600.0).features("tnum"),
+                        t.text2,
+                    )),
+                ),
+        );
+    }
 
     col()
+        .key("top-energy-card")
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .h(136.0)
-        .radius(13.0)
+        .px(16.0)
+        .py(16.0)
+        .gap(10.0)
+        .radius(14.0)
         .continuous_corners()
         .fill(bg)
         .border(t.hair, border)
-        .clip_rounded(13.0)
         .child(
             row()
                 .w_full()
-                .h(30.0)
-                .px(14.0)
                 .center_y()
                 .justify_between()
-                .child(label(title, TextStyle::new(10.0, 600.0), t.text3))
                 .child(label(
-                    headline,
-                    TextStyle::new(11.5, 600.0).features("tnum"),
-                    t.text2,
-                )),
+                    "ENERGY IMPACT",
+                    TextStyle::new(10.5, 600.0),
+                    t.text3,
+                ))
+                .child(label("Top active processes", theme::CAPTION, t.text3)),
         )
-        .child(
-            el().w_full()
-                .grow(1.0)
-                .shrink()
-                .min_h(0.0)
-                .px(2.0)
-                .pb(2.0)
-                .child(chart),
-        )
+        .child(list)
 }
 
 // ── Cooling & Fan Control ────────────────────────────────────────────────────
 
 fn fans_section(fans: &[FanChannel], t: Theme) -> El {
-    let bg = if t.dark {
-        Color::WHITE.alpha(0.028)
-    } else {
-        Color::srgba(0xF7F7_F9FF)
-    };
-    let border = if t.dark {
-        Color::WHITE.alpha(0.075)
-    } else {
-        Color::BLACK.alpha(0.065)
-    };
+    let (bg, border) = card_surface(t);
 
     let hdr = row()
         .w_full()
         .center_y()
         .justify_between()
-        .child(label("Cooling & Fan Control", TextStyle::new(14.5, 600.0), t.text))
+        .child(label(
+            "Cooling & Fan Control",
+            TextStyle::new(14.5, 600.0),
+            t.text,
+        ))
         .child(label("PWM duty & automatic curves", theme::CAPTION, t.text3));
-
-    if fans.is_empty() {
-        return col()
-            .w_full()
-            .gap(10.0)
-            .child(hdr)
-            .child(
-                row()
-                    .w_full()
-                    .px(16.0)
-                    .py(14.0)
-                    .radius(12.0)
-                    .continuous_corners()
-                    .fill(bg)
-                    .border(t.hair, border)
-                    .child(label(
-                        "No hardware fan controllers exposed by kernel hwmon drivers.",
-                        theme::SMALL,
-                        t.text3,
-                    )),
-            );
-    }
 
     let mut card = col()
         .key("fans-table")
         .w_full()
-        .radius(12.0)
+        .radius(14.0)
         .continuous_corners()
         .fill(bg)
         .border(t.hair, border)
-        .clip_rounded(12.0);
+        .clip_rounded(14.0);
 
     let total = fans.len();
     for (i, fan) in fans.iter().enumerate() {
@@ -563,103 +1151,228 @@ fn fan_pill(key: &str, text: &str, active: bool, t: Theme) -> El {
         ))
 }
 
-// ── Inset-Grouped Thermal Sensors Table ──────────────────────────────────────
+// ── Organized 2-Column Subsystem Thermal Sensor Grid ─────────────────────────
 
-fn thermal_table(sensors: &[ThermalSensor], t: Theme) -> El {
-    let bg = if t.dark {
-        Color::WHITE.alpha(0.028)
-    } else {
-        Color::srgba(0xF7F7_F9FF)
-    };
-    let border = if t.dark {
-        Color::WHITE.alpha(0.075)
-    } else {
-        Color::BLACK.alpha(0.065)
-    };
+fn thermal_groups_grid(sensors: &[ThermalSensor], t: Theme) -> El {
+    let hdr = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .child(label("Thermal Sensors", TextStyle::new(14.5, 600.0), t.text))
+        .child(label(
+            format!("{} active zones by subsystem", sensors.len()),
+            theme::CAPTION,
+            t.text3,
+        ));
+
+    let specs: [(ThermalCategory, &str, Color); 5] = [
+        (ThermalCategory::Cpu, "PROCESSOR", t.orange),
+        (ThermalCategory::Gpu, "GRAPHICS", t.indigo),
+        (ThermalCategory::Storage, "STORAGE", t.teal),
+        (ThermalCategory::Power, "POWER & BATTERY", t.blue),
+        (ThermalCategory::System, "ENCLOSURE & WIRELESS", t.text2),
+    ];
+
+    let mut non_empty: Vec<(ThermalCategory, &str, Color, Vec<&ThermalSensor>)> = Vec::new();
+    for (cat, title, accent) in specs {
+        let items: Vec<&ThermalSensor> = sensors.iter().filter(|s| s.category == cat).collect();
+        if !items.is_empty() {
+            non_empty.push((cat, title, accent, items));
+        }
+    }
+
+    if non_empty.len() <= 1 {
+        let mut single = col().w_full().gap(10.0).child(hdr);
+        for (cat, title, accent, items) in non_empty {
+            single = single.child(thermal_group_card(cat, title, accent, &items, t));
+        }
+        return single;
+    }
+
+    // Balance subsystem cards cleanly into two masonry columns by sensor row count.
+    let mut left_col = col().grow(1.0).shrink().min_w(0.0).gap(14.0);
+    let mut right_col = col().grow(1.0).shrink().min_w(0.0).gap(14.0);
+    let mut left_weight = 0usize;
+    let mut right_weight = 0usize;
+
+    for (cat, title, accent, items) in non_empty {
+        let weight = items.len() + 2;
+        let card = thermal_group_card(cat, title, accent, &items, t);
+        if left_weight <= right_weight {
+            left_col = left_col.child(card);
+            left_weight += weight;
+        } else {
+            right_col = right_col.child(card);
+            right_weight += weight;
+        }
+    }
+
+    col()
+        .w_full()
+        .gap(12.0)
+        .child(hdr)
+        .child(row().w_full().gap(16.0).child(left_col).child(right_col))
+}
+
+fn thermal_group_card(
+    cat: ThermalCategory,
+    title: &str,
+    accent: Color,
+    items: &[&ThermalSensor],
+    t: Theme,
+) -> El {
+    let (bg, border) = card_surface(t);
     let track_bg = if t.dark {
         Color::WHITE.alpha(0.08)
     } else {
         Color::BLACK.alpha(0.07)
     };
 
-    let hdr = row()
+    let peak = items.iter().map(|s| s.temp_c).fold(0.0f32, f32::max);
+    let peak_col = if cat == ThermalCategory::Power {
+        if peak >= 90.0 {
+            t.red
+        } else if peak >= 80.0 {
+            t.orange
+        } else {
+            t.green
+        }
+    } else {
+        temp_color(peak, t)
+    };
+
+    let group_hdr = row()
         .w_full()
+        .h(36.0)
+        .px(14.0)
         .center_y()
         .justify_between()
-        .child(label("Thermal Sensors", TextStyle::new(14.5, 600.0), t.text))
-        .child(label("Hardware die & board zones", theme::CAPTION, t.text3));
-
-    if sensors.is_empty() {
-        return col().w_full().gap(10.0).child(hdr).child(
+        .child(
             row()
-                .w_full()
-                .px(16.0)
-                .py(14.0)
-                .radius(12.0)
-                .fill(bg)
-                .border(t.hair, border)
-                .child(label("No thermal sensors exposed.", theme::SMALL, t.text3)),
-        );
-    }
+                .center_y()
+                .gap(7.0)
+                .child(el().size(6.5, 6.5).radius(3.25).fill(accent))
+                .child(label(title, TextStyle::new(10.5, 600.0), t.text2)),
+        )
+        .child(label(
+            format!("Peak {peak:.1} °C"),
+            TextStyle::new(11.0, 600.0).features("tnum"),
+            peak_col,
+        ));
 
     let mut card = col()
-        .key("thermal-table")
+        .key(format!("thermal-group-{title}"))
         .w_full()
-        .radius(12.0)
+        .radius(14.0)
         .continuous_corners()
         .fill(bg)
         .border(t.hair, border)
-        .clip_rounded(12.0);
+        .clip_rounded(14.0)
+        .child(group_hdr)
+        .child(inset_divider(0.0, t));
 
-    let total = sensors.len();
-    for (i, s) in sensors.iter().enumerate() {
-        let col_t = temp_color(s.temp_c, t);
+    let total = items.len();
+    for (i, s) in items.iter().enumerate() {
+        let col_t = if cat == ThermalCategory::Power && s.name.contains("Charger") {
+            if s.temp_c >= 95.0 {
+                t.red
+            } else if s.temp_c >= 82.0 {
+                t.orange
+            } else {
+                t.green
+            }
+        } else {
+            temp_color(s.temp_c, t)
+        };
         let max_scale = s.crit_c.unwrap_or(100.0).max(80.0);
         let frac = ((s.temp_c - 15.0) / (max_scale - 15.0)).clamp(0.04, 1.0);
-        let meta = match (s.high_c, s.crit_c) {
-            (_, Some(c)) => format!("{} · Crit {c:.0}°", s.chip),
-            (Some(h), None) => format!("{} · High {h:.0}°", s.chip),
-            (None, None) => s.chip.clone(),
-        };
+        let source = friendly_chip_name(&s.chip);
 
         card = card.child(
             row()
                 .w_full()
-                .h(38.0)
-                .px(16.0)
-                .gap(14.0)
+                .h(34.0)
+                .px(14.0)
+                .gap(10.0)
                 .center_y()
                 .child(
-                    label_trunc(&s.name, TextStyle::new(13.0, 500.0), t.text)
+                    label_trunc(&s.name, TextStyle::new(12.5, 500.0), t.text)
                         .grow(1.0)
                         .shrink()
                         .min_w(0.0),
                 )
-                .child(label(meta, theme::CAPTION, t.text3))
+                .child(label(source, TextStyle::new(10.5, 400.0), t.text3))
                 .child(
                     row()
-                        .w(92.0)
-                        .h(5.0)
-                        .radius(2.5)
+                        .w(60.0)
+                        .h(4.5)
+                        .radius(2.25)
                         .fill(track_bg)
-                        .clip_rounded(2.5)
-                        .child(el().grow(frac).h_full().radius(2.5).fill(col_t))
+                        .clip_rounded(2.25)
+                        .child(el().grow(frac).h_full().radius(2.25).fill(col_t))
                         .child(el().grow((1.0 - frac).max(0.001)).h_full()),
                 )
                 .child(
-                    row().w(58.0).justify_end().child(label(
-                        format!("{:.1} °C", s.temp_c),
-                        TextStyle::new(13.0, 600.0).features("tnum"),
+                    row().w(52.0).justify_end().child(label(
+                        format!("{:.1}°", s.temp_c),
+                        TextStyle::new(12.5, 600.0).features("tnum"),
                         col_t,
                     )),
                 ),
         );
         if i + 1 < total {
-            card = card.child(inset_divider(16.0, t));
+            card = card.child(inset_divider(14.0, t));
         }
     }
 
-    col().w_full().gap(10.0).child(hdr).child(card)
+    card
+}
+
+// ── Helpers ──────────────────────────────────────────────────────────────────
+
+fn card_surface(t: Theme) -> (Color, Color) {
+    if t.dark {
+        (Color::srgba(0x1717_1AFF), Color::WHITE.alpha(0.08))
+    } else {
+        (Color::WHITE, Color::BLACK.alpha(0.07))
+    }
+}
+
+fn additive_power_rails(rails: &[PowerRail]) -> Vec<&PowerRail> {
+    let has_pkg = rails.iter().any(|r| r.name == "CPU Package");
+    rails
+        .iter()
+        .filter(|r| !(has_pkg && r.name == "CPU Cores"))
+        .filter(|r| {
+            r.name != "Total System Power"
+                && r.name != "AC Input Power"
+                && !r.name.starts_with("System Total")
+                && !r.name.starts_with("Battery ")
+        })
+        .collect()
+}
+
+fn format_duration_mins(mins: u32) -> String {
+    let h = mins / 60;
+    let m = mins % 60;
+    if h > 0 {
+        format!("{h}h {m:02}m")
+    } else {
+        format!("{m}m")
+    }
+}
+
+fn friendly_chip_name(chip: &str) -> &str {
+    match chip {
+        "macsmc_hwmon" => "SMC",
+        "macsmc_battery" => "Battery",
+        "apple_pmp" => "SoC PMP",
+        "nvme" => "NVMe",
+        "k10temp" | "zenpower" => "AMD CPU",
+        "coretemp" => "Intel CPU",
+        "amdgpu" => "AMD GPU",
+        other => other,
+    }
 }
 
 fn rail_color(r: &PowerRail, gpu_seen: usize, t: Theme) -> Color {
@@ -667,12 +1380,14 @@ fn rail_color(r: &PowerRail, gpu_seen: usize, t: Theme) -> Color {
         PowerCategory::Cpu => t.blue,
         PowerCategory::Gpu => match gpu_seen {
             0 => t.indigo,
-            1 => if t.dark {
-                Color::srgba(0xBF5A_F2FF)
-            } else {
-                Color::srgba(0xAF52_DEFF)
-            },
-            _ => t.orange,
+            1 => {
+                if t.dark {
+                    Color::srgba(0xBF5A_F2FF)
+                } else {
+                    Color::srgba(0xAF52_DEFF)
+                }
+            }
+            _ => t.teal,
         },
         PowerCategory::Memory => t.teal,
         PowerCategory::System => t.orange,
@@ -685,11 +1400,13 @@ fn short_rail_name(name: &str) -> &str {
         .unwrap_or(name)
 }
 
-fn temp_color(temp_c: f32, t: Theme) -> Color {
-    if temp_c >= 85.0 {
+fn temp_color(c: f32, t: Theme) -> Color {
+    if c >= 85.0 {
         t.red
-    } else if temp_c >= 70.0 {
+    } else if c >= 70.0 {
         t.orange
+    } else if c >= 50.0 {
+        t.text
     } else {
         t.green
     }

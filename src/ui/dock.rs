@@ -103,13 +103,36 @@ fn memory_dock(s: &ActivityApp, t: Theme) -> (El, El, El) {
         t.green
     };
 
+    let mc = &s.hw.mem_compression;
+    let compressed_bytes = mc.compressed_pool_bytes.max(snap.mem_zswap);
+    let swap_line = if mc.pagerd_active && snap.swap_total == 0 && mc.dynamic_swap_total_bytes == 0
+    {
+        "Dynamic (Idle)".into()
+    } else {
+        format_bytes(snap.swap_used)
+    };
+
     let left = col()
         .w_full()
         .gap(8.0)
         .child(stat_row_plain("Physical Memory", format_bytes(snap.mem_total), t))
         .child(stat_row_dot("Memory Used", format_bytes(snap.mem_used), pressure_col, t))
-        .child(stat_row_plain("Cached Files", format_bytes(snap.mem_cached), t))
-        .child(stat_row_plain("Swap Used", format_bytes(snap.swap_used), t));
+        .child(if mc.zswap_enabled || compressed_bytes > 0 {
+            stat_row_plain(
+                "Compressed",
+                if compressed_bytes > 0 {
+                    format_bytes(compressed_bytes)
+                } else if !mc.compressor.is_empty() {
+                    format!("0 B ({})", mc.compressor)
+                } else {
+                    "0 B".into()
+                },
+                t,
+            )
+        } else {
+            stat_row_plain("Cached Files", format_bytes(snap.mem_cached), t)
+        })
+        .child(stat_row_plain("Swap Used", swap_line, t));
 
     let chart = chart_well(
         "MEMORY PRESSURE",
@@ -139,20 +162,21 @@ fn energy_dock(s: &ActivityApp, t: Theme) -> (El, El, El) {
         t.green
     };
 
-    let power_str = snap
-        .power_watts
+    let total_w = if s.hw.total_power_watts >= 0.1 {
+        Some(s.hw.total_power_watts)
+    } else {
+        snap.power_watts.filter(|&w| w >= 0.1)
+    };
+    let power_str = total_w
         .map(|w| format!("{w:.1} W"))
         .unwrap_or_else(|| "AC Power".into());
-    let bat_str = snap
-        .battery_pct
-        .map(|b| {
-            format!(
-                "{:.0}%{}",
-                b,
-                if snap.on_ac { " · Charging" } else { "" }
-            )
-        })
-        .unwrap_or_else(|| "Desktop AC".into());
+    let bat_str = if let Some(bat) = &s.hw.battery {
+        format!("{:.0}% · {}", bat.pct, bat.status)
+    } else if let Some(b) = snap.battery_pct {
+        format!("{:.0}%{}", b, if snap.on_ac { " · AC" } else { "" })
+    } else {
+        "Desktop AC".into()
+    };
     let temp_str = snap
         .temp_celsius
         .map(|c| format!("{c:.1} °C"))
@@ -181,12 +205,22 @@ fn energy_dock(s: &ActivityApp, t: Theme) -> (El, El, El) {
             t,
         ));
 
-    let chart = chart_well(
-        "ENERGY IMPACT",
-        &format!("{:.0}", snap.energy_total_impact),
-        charts::pressure_area_chart(&s.history.energy, 100.0, col_energy, t),
-        t,
-    );
+    let chart = if let Some(w) = total_w {
+        let ceil = charts::nice_power_ceiling(&s.hw_history.total_power);
+        chart_well(
+            "POWER DRAW",
+            &format!("{w:.1} W"),
+            charts::power_area_chart(&s.hw_history.total_power, ceil, None, col_energy, t),
+            t,
+        )
+    } else {
+        chart_well(
+            "ENERGY IMPACT",
+            &format!("{:.0}", snap.energy_total_impact),
+            charts::pressure_area_chart(&s.history.energy, 100.0, col_energy, t),
+            t,
+        )
+    };
 
     let right = col()
         .w_full()
