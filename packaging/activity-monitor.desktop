@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Activity Monitor
+GenericName=System & Process Monitor
+Comment=Monitor CPU, Memory, Energy, Disk, and Network activity on Linux
+Exec=activity-monitor
+Icon=com.djdeveloperr.ActivityMonitor
+Terminal=false
+Categories=System;Monitor;Utility;
+Keywords=activity;monitor;cpu;memory;ram;disk;network;energy;process;top;htop;
+StartupNotify=true
+StartupWMClass=com.djdeveloperr.ActivityMonitor

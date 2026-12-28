@@ -1,0 +1,42 @@
+[package]
+name = "activity-monitor"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["Dj <DjDeveloperr>"]
+description = "Native macOS-style Activity Monitor for Linux in Rust (CPU, Memory, Energy, Disk, Network)"
+repository = "https://github.com/DjDeveloperr/ActivityMonitor"
+keywords = ["activity-monitor", "system-monitor", "linux", "wayland", "hyprland"]
+categories = ["gui"]
+
+[[bin]]
+name = "activity-monitor"
+path = "src/main.rs"
+
+[dependencies]
+cupertino-kit = { git = "https://github.com/DjDeveloperr/cupertino-kit", branch = "main" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "c7334ad92ccd848688370863d20e89cd46e67790" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dirs = "6"
+log = "0.4"
+env_logger = "0.11"
+
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "c7334ad92ccd848688370863d20e89cd46e67790" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "c7334ad92ccd848688370863d20e89cd46e67790" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "c7334ad92ccd848688370863d20e89cd46e67790" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "c7334ad92ccd848688370863d20e89cd46e67790" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "c7334ad92ccd848688370863d20e89cd46e67790" }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = "debuginfo"
