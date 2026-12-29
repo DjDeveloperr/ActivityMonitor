@@ -2,7 +2,7 @@
 
 use cupertino_kit::{
     Theme, ToastKind, destructive_btn, divider_subtle, ic, icon_btn, icons, inset_divider, label,
-    label_trunc, label_wrap, modal_sheet, pill_badge, secondary_btn, theme,
+    label_trunc, label_wrap, modal_sheet_dismiss, pill_badge, secondary_btn, theme,
 };
 use rune::{Color, Cursor, El, ScrollSpec, TextStyle, Tx, col, el, row};
 
@@ -219,7 +219,10 @@ pub fn inspector_sheet(p: &ProcessInfo, win_h: f32, t: Theme) -> El {
         .child(divider_subtle(t))
         .child(actions);
 
-    modal_sheet("inspector-modal", 490.0, content, t)
+    modal_sheet_dismiss("inspector-modal", 490.0, content, t, |s: &mut ActivityApp| {
+        s.inspector_open = false;
+        s.dirty = true;
+    })
 }
 
 pub fn quit_confirm_sheet(pid: i32, name: &str, t: Theme) -> El {
@@ -287,7 +290,10 @@ pub fn quit_confirm_sheet(pid: i32, name: &str, t: Theme) -> El {
                 ),
         );
 
-    modal_sheet("quit-modal", 400.0, content, t)
+    modal_sheet_dismiss("quit-modal", 400.0, content, t, |s: &mut ActivityApp| {
+        s.confirm_quit = None;
+        s.dirty = true;
+    })
 }
 
 fn grouped_card(key: &str, rows: Vec<El>, t: Theme) -> El {
@@ -334,4 +340,44 @@ fn kv(field: &str, value: String, t: Theme) -> El {
                 .shrink()
                 .min_w(0.0),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::{Env, Runtime};
+
+    use crate::state::{ActivityApp, Page, PerfDevice, SavedPrefs, Tab};
+    use crate::ui;
+
+    #[test]
+    fn inspector_modal_blocks_background_hover_and_dismisses_on_outside_click() {
+        let app = ActivityApp::new(
+            true,
+            SavedPrefs::default(),
+            Page::Power,
+            Tab::Cpu,
+            PerfDevice::Cpu,
+            false,
+            true, // inspector open
+        );
+        let mut rt = Runtime::new(app, ui::view, (980.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.state.inspector_open);
+
+        // Moving pointer over background (both over the dimmed sidebar and over the power chart
+        // behind the modal) must NOT trigger background hover or chart scrubbing.
+        rt.pointer_move(60.0, 120.0);
+        rt.frame(0.0);
+        assert_eq!(rt.state.chart_hover, None);
+
+        rt.pointer_move(820.0, 220.0);
+        rt.frame(0.0);
+        assert_eq!(rt.state.chart_hover, None);
+
+        // Clicking outside the modal card (left dimmed backdrop) must dismiss the inspector.
+        rt.pointer_down(40.0, 40.0);
+        rt.pointer_up(40.0, 40.0);
+        rt.frame(0.0);
+        assert!(!rt.state.inspector_open, "outside click must dismiss inspector modal");
+    }
 }

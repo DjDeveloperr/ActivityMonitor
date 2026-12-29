@@ -431,17 +431,18 @@ impl TelemetryCollector {
             .cloned()
             .unwrap_or_else(|| uid.to_string());
 
-        let cmdline = fs::read(format!("{base}/cmdline"))
+        let argv: Vec<String> = fs::read(format!("{base}/cmdline"))
             .ok()
             .map(|bytes| {
                 bytes
                     .split(|&b| b == 0)
                     .filter(|s| !s.is_empty())
                     .map(|s| String::from_utf8_lossy(s).into_owned())
-                    .collect::<Vec<_>>()
-                    .join(" ")
+                    .collect()
             })
             .unwrap_or_default();
+        let cmdline = argv.join(" ");
+        let name = resolve_process_name(&parsed.comm, &argv);
 
         let (disk_read_bytes, disk_write_bytes, raw_io) =
             if let Ok(io_txt) = fs::read_to_string(format!("{base}/io")) {
@@ -467,13 +468,13 @@ impl TelemetryCollector {
         let io_mb_s = ((disk_read_rate + disk_write_rate) / 1_048_576.0) as f32;
         let energy_impact = (cpu_pct * 0.85 + io_mb_s * 1.4).max(0.0);
 
-        let kind = classify_process(&parsed.comm, &cmdline, uid, parsed.ppid);
+        let kind = classify_process(&name, &cmdline, uid, parsed.ppid);
 
         Some((
             ProcessInfo {
                 pid,
                 ppid: parsed.ppid,
-                name: parsed.comm,
+                name,
                 cmdline,
                 user,
                 uid,
@@ -548,6 +549,29 @@ struct ParsedStat {
     stime: u64,
     threads: u32,
     rss_pages: u64,
+}
+
+/// Linux `/proc/<pid>/stat` truncates `comm` to `TASK_COMM_LEN - 1` (15 bytes),
+/// cutting off names like `activity-monitor` -> `activity-monito` or
+/// `gnome-keyring-daemon` -> `gnome-keyring-d`. Recover the full executable/script
+/// basename from `argv` whenever `comm` hit the 15-byte cap and is a prefix of it.
+fn resolve_process_name(comm: &str, argv: &[String]) -> String {
+    if comm.len() == 15 {
+        for arg in argv.iter().take(2) {
+            if arg.starts_with("--") {
+                continue;
+            }
+            let base = arg
+                .rsplit('/')
+                .next()
+                .unwrap_or(arg.as_str())
+                .trim_start_matches('-');
+            if base.len() > 15 && base.starts_with(comm) {
+                return base.to_owned();
+            }
+        }
+    }
+    comm.to_owned()
 }
 
 fn parse_proc_stat_line(line: &str) -> Option<ParsedStat> {
@@ -1899,6 +1923,44 @@ mod tests {
             .extra_info
             .iter()
             .any(|(k, v)| k == "URL" && v == "https://github.com/DjDeveloperr/ActivityMonitor"));
+    }
+
+    #[test]
+    fn resolve_process_name_recovers_truncated_linux_comm() {
+        assert_eq!(
+            resolve_process_name(
+                "activity-monito",
+                &["/home/dj/.local/bin/activity-monitor".into()]
+            ),
+            "activity-monitor"
+        );
+        assert_eq!(
+            resolve_process_name(
+                "gnome-keyring-d",
+                &["/usr/bin/gnome-keyring-daemon".into(), "--start".into()]
+            ),
+            "gnome-keyring-daemon"
+        );
+        // Script executed via interpreter whose comm was set to the script name.
+        assert_eq!(
+            resolve_process_name(
+                "aurora-sync-dae",
+                &["/usr/bin/python3".into(), "/usr/local/bin/aurora-sync-daemon".into()]
+            ),
+            "aurora-sync-daemon"
+        );
+        // Custom prctl(PR_SET_NAME) or short names are never overwritten.
+        assert_eq!(
+            resolve_process_name(
+                "Isolated Web Co",
+                &["/usr/lib/firefox/firefox".into(), "-contentproc".into()]
+            ),
+            "Isolated Web Co"
+        );
+        assert_eq!(
+            resolve_process_name("bash", &["/usr/bin/bash".into()]),
+            "bash"
+        );
     }
 
     #[test]

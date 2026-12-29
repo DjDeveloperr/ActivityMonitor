@@ -216,6 +216,7 @@ pub struct ActivityApp {
     pub perf_device: PerfDevice,
     pub cpu_per_core: bool,
     pub power_breakdown_graph: bool,
+    pub selected_power_rail: Option<String>,
 
     pub sort_col: SortCol,
     pub sort_asc: bool,
@@ -291,6 +292,7 @@ impl ActivityApp {
             perf_device: initial_device,
             cpu_per_core,
             power_breakdown_graph: true,
+            selected_power_rail: None,
             sort_col,
             sort_asc,
             search: TextEdit::default(),

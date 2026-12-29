@@ -751,7 +751,7 @@ checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 [[package]]
 name = "cupertino-kit"
 version = "0.1.0"
-source = "git+https://github.com/DjDeveloperr/cupertino-kit?branch=main#5c3b49ca378661028e8aa88c12b5521c58521e51"
+source = "git+https://github.com/DjDeveloperr/cupertino-kit?branch=main#8faf249c2c365ac0c0d06fa0dad36f31cc14685f"
 dependencies = [
  "libglass",
  "rune",

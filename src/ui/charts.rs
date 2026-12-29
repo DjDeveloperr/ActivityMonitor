@@ -449,6 +449,7 @@ pub fn stacked_power_chart(
     ceiling: f32,
     avg_watts: Option<f32>,
     hover_idx: Option<usize>,
+    highlight_layer: Option<usize>,
     t: Theme,
 ) -> El {
     let grid_col = grid_color(t);
@@ -507,8 +508,8 @@ pub fn stacked_power_chart(
             .map(|p| [p[0], baseline_y])
             .collect();
 
-        let top_alpha = if t.dark { 0.42 } else { 0.30 };
-        let bot_alpha = if t.dark { 0.16 } else { 0.10 };
+        let base_top_alpha = if t.dark { 0.42 } else { 0.30 };
+        let base_bot_alpha = if t.dark { 0.16 } else { 0.10 };
 
         for (idx, (upper, color)) in cum_curves.iter().enumerate() {
             let lower = if idx == 0 {
@@ -516,13 +517,29 @@ pub fn stacked_power_chart(
             } else {
                 &cum_curves[idx - 1].0
             };
-            shape = fill_band_smooth(shape, upper, lower, *color, top_alpha, bot_alpha, 8);
             let is_top = idx + 1 == cum_curves.len();
-            shape = shape.stroke(
-                upper.clone(),
-                if is_top { 1.85 } else { 1.25 },
-                if is_top { *color } else { color.alpha(0.88) },
-            );
+            let (top_a, bot_a, stroke_w, stroke_col) = match highlight_layer {
+                Some(hl) if hl == idx => (
+                    if t.dark { 0.56 } else { 0.42 },
+                    if t.dark { 0.24 } else { 0.16 },
+                    2.15,
+                    *color,
+                ),
+                Some(_) => (
+                    base_top_alpha * 0.24,
+                    base_bot_alpha * 0.24,
+                    1.0,
+                    color.alpha(0.32),
+                ),
+                None => (
+                    base_top_alpha,
+                    base_bot_alpha,
+                    if is_top { 1.85 } else { 1.25 },
+                    if is_top { *color } else { color.alpha(0.88) },
+                ),
+            };
+            shape = fill_band_smooth(shape, upper, lower, *color, top_a, bot_a, 8);
+            shape = shape.stroke(upper.clone(), stroke_w, stroke_col);
         }
 
         if let Some(avg) = avg_watts

@@ -205,6 +205,9 @@ pub struct HardwareSnapshot {
     pub thermal_pressure: Option<u32>,
     pub fans: Vec<FanChannel>,
     pub mem_compression: MemoryCompressionInfo,
+    pub display_brightness_pct: Option<f32>,
+    pub usb_c_power_watts: f32,
+    pub audio_active: bool,
 }
 
 /// Rolling 60-sample device histories for Performance & Power/Thermals charts.
@@ -472,7 +475,11 @@ impl HardwareCollector {
         let disks = self.sample_disks(dt);
         let nets = self.sample_nets(dt);
         let mut battery = read_system_battery();
-        let (power_rails, rapl_restricted) = self.sample_power_rails(now, &gpus, battery.as_ref());
+        let display_brightness_pct = read_display_brightness_pct();
+        let usb_c_power_watts = read_usb_c_port_power_watts();
+        let audio_active = read_audio_playback_active();
+        let (power_rails, rapl_restricted) =
+            self.sample_power_rails(now, &gpus, battery.as_ref(), usb_c_power_watts);
         let total_power_watts = compute_total_power(&power_rails, battery.as_ref());
         if let Some(bat) = battery.as_mut() {
             if bat.ac_input_watts.is_none()
@@ -511,6 +518,9 @@ impl HardwareCollector {
             thermal_pressure,
             fans,
             mem_compression,
+            display_brightness_pct,
+            usb_c_power_watts,
+            audio_active,
         }
     }
 
@@ -1053,6 +1063,7 @@ impl HardwareCollector {
         now: Instant,
         gpus: &[GpuDevice],
         battery: Option<&BatteryDetails>,
+        usb_c_power_watts: f32,
     ) -> (Vec<PowerRail>, bool) {
         let mut rails = Vec::new();
         let mut rapl_restricted = false;
@@ -1146,10 +1157,7 @@ impl HardwareCollector {
                 }
                 let indices = hwmon_channel_indices(&dir, "power");
                 let is_macsmc = chip.contains("macsmc");
-                let mut smc_pdtp_watts: Option<f32> = None;
-                let mut smc_has_split_display = false;
-                let mut smc_sub_sum = 0.0f32;
-                let mut smc_total_sys: Option<f32> = None;
+                let mut smc = AppleSmcPowerReadings::default();
 
                 for idx in indices {
                     let lbl_raw = fs::read_to_string(dir.join(format!("power{idx}_label")))
@@ -1167,64 +1175,34 @@ impl HardwareCollector {
                     };
                     let watts = (uw.abs() / 1_000_000.0) as f32;
 
-                    // On Apple SMC hwmon, keep clean named rails plus verified subsystem rails
-                    // ("SMC PPMC" = Apple SoC, "SMC PBwo" = Display Backlight, "SMC PDCP" = Display Panel,
-                    // "SMC PDTP" = Display Total fallback) and ignore low-level debug SMC keys.
+                    // On Apple SMC hwmon, collect verified subsystem rails + synchronized PPBUS
+                    // total (`SMC PPBR`) so instantaneous SoC/Display spikes never outrun the
+                    // multi-second smoothed `Total System Power` (`PSTR`) register.
                     if is_macsmc {
                         match lbl_raw.as_deref() {
-                            Some("Total System Power") if (0.05..=800.0).contains(&watts) => {
-                                smc_total_sys = Some(watts);
-                                rails.push(PowerRail {
-                                    name: "Total System Power".into(),
-                                    source: chip.clone(),
-                                    watts,
-                                    limit_watts: None,
-                                    category: PowerCategory::System,
-                                });
+                            Some("Total System Power") if watts <= 800.0 => {
+                                smc.pstr_watts = Some(watts);
                             }
-                            Some("AC Input Power") if (0.05..=800.0).contains(&watts) => {
-                                rails.push(PowerRail {
-                                    name: "AC Input Power".into(),
-                                    source: chip.clone(),
-                                    watts,
-                                    limit_watts: None,
-                                    category: PowerCategory::System,
-                                });
+                            Some("SMC PPBR") if watts <= 800.0 => {
+                                smc.ppbr_watts = Some(watts);
                             }
-                            Some("SMC PPMC") if (0.01..=250.0).contains(&watts) => {
-                                smc_sub_sum += watts;
-                                rails.push(PowerRail {
-                                    name: "Apple SoC".into(),
-                                    source: chip.clone(),
-                                    watts,
-                                    limit_watts: None,
-                                    category: PowerCategory::Cpu,
-                                });
+                            Some("SMC PBat") if watts <= 800.0 => {
+                                smc.pbat_watts = Some(watts);
                             }
-                            Some("SMC PBwo") if (0.01..=100.0).contains(&watts) => {
-                                smc_has_split_display = true;
-                                smc_sub_sum += watts;
-                                rails.push(PowerRail {
-                                    name: "Display Backlight".into(),
-                                    source: chip.clone(),
-                                    watts,
-                                    limit_watts: None,
-                                    category: PowerCategory::Display,
-                                });
+                            Some("AC Input Power") if watts <= 800.0 => {
+                                smc.ac_input_watts = Some(watts);
                             }
-                            Some("SMC PDCP") if (0.01..=100.0).contains(&watts) => {
-                                smc_has_split_display = true;
-                                smc_sub_sum += watts;
-                                rails.push(PowerRail {
-                                    name: "Display Panel".into(),
-                                    source: chip.clone(),
-                                    watts,
-                                    limit_watts: None,
-                                    category: PowerCategory::Display,
-                                });
+                            Some("SMC PPMC") if watts <= 250.0 => {
+                                smc.ppmc_watts = Some(watts);
                             }
-                            Some("SMC PDTP") if (0.01..=100.0).contains(&watts) => {
-                                smc_pdtp_watts = Some(watts);
+                            Some("SMC PBwo") if watts <= 100.0 => {
+                                smc.pbwo_watts = Some(watts);
+                            }
+                            Some("SMC PDCP") if watts <= 100.0 => {
+                                smc.pdcp_watts = Some(watts);
+                            }
+                            Some("SMC PDTP") if watts <= 100.0 => {
+                                smc.pdtp_watts = Some(watts);
                             }
                             _ => {}
                         }
@@ -1261,32 +1239,17 @@ impl HardwareCollector {
                 }
 
                 if is_macsmc {
-                    if !smc_has_split_display
-                        && let Some(disp_w) = smc_pdtp_watts
-                    {
-                        smc_sub_sum += disp_w;
-                        rails.push(PowerRail {
-                            name: "Display".into(),
-                            source: chip.clone(),
-                            watts: disp_w,
-                            limit_watts: None,
-                            category: PowerCategory::Display,
-                        });
-                    }
-                    if let Some(sys_w) = smc_total_sys
-                        && smc_sub_sum > 0.0
-                    {
-                        let other_w = (sys_w - smc_sub_sum).max(0.0);
-                        if other_w >= 0.05 {
-                            rails.push(PowerRail {
-                                name: "System & I/O".into(),
-                                source: chip.clone(),
-                                watts: other_w,
-                                limit_watts: None,
-                                category: PowerCategory::System,
-                            });
-                        }
-                    }
+                    let on_ac = battery.is_some_and(|b| b.on_ac);
+                    let charging = battery.is_some_and(|b| {
+                        b.on_ac && b.status.eq_ignore_ascii_case("Charging")
+                    });
+                    rails.extend(build_apple_smc_rails(
+                        &chip,
+                        &smc,
+                        usb_c_power_watts,
+                        on_ac,
+                        charging,
+                    ));
                 }
             }
         }
@@ -1320,6 +1283,264 @@ impl HardwareCollector {
         });
         (rails, rapl_restricted)
     }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct AppleSmcPowerReadings {
+    /// `Total System Power` (`PSTR`): multi-second smoothed whole-system power.
+    pstr_watts: Option<f32>,
+    /// `SMC PPBR`: main `PPBUS` system rail, time-synchronized with `PPMC` & `PDTP`.
+    ppbr_watts: Option<f32>,
+    /// `SMC PBat`: fast battery discharge/charge rail.
+    pbat_watts: Option<f32>,
+    /// `AC Input Power`.
+    ac_input_watts: Option<f32>,
+    /// `SMC PPMC`: Apple SoC master PMIC input (CPU + GPU + Unified DRAM + media).
+    ppmc_watts: Option<f32>,
+    /// `SMC PBwo`: Display LED backlight rail.
+    pbwo_watts: Option<f32>,
+    /// `SMC PDCP`: Display panel / TCON rail.
+    pdcp_watts: Option<f32>,
+    /// `SMC PDTP`: Combined display rail fallback (`PBwo + PDCP`).
+    pdtp_watts: Option<f32>,
+}
+
+/// Converts raw `macsmc_hwmon` power readings into a stable, time-synchronized set of rails.
+///
+/// On Apple Silicon (e.g. MacBook Neo A18 Pro), `Total System Power` (`PSTR`) is a heavily
+/// smoothed multi-second average whereas `SMC PPMC` and `SMC PBwo`/`PDCP` are fast (~1s)
+/// rails. Subtracting fast sub-rails from lagging `PSTR` caused `System & I/O` to dip negative
+/// during CPU spikes and randomly vanish. Using the synchronized `SMC PPBR` bus rail (when
+/// discharging or not actively charging) and keeping every present SMC subsystem rail in the
+/// output list guarantees zero flicker or disappearing series.
+fn build_apple_smc_rails(
+    chip: &str,
+    smc: &AppleSmcPowerReadings,
+    usb_c_power_watts: f32,
+    on_ac: bool,
+    charging: bool,
+) -> Vec<PowerRail> {
+    let mut out = Vec::new();
+    let mut sub_sum = 0.0f32;
+    let mut has_sub = false;
+
+    if let Some(w) = smc.ppmc_watts {
+        let w = w.max(0.0);
+        sub_sum += w;
+        has_sub = true;
+        out.push(PowerRail {
+            name: "Apple SoC".into(),
+            source: chip.to_owned(),
+            watts: w,
+            limit_watts: None,
+            category: PowerCategory::Cpu,
+        });
+    }
+
+    let has_split_display = smc.pbwo_watts.is_some() || smc.pdcp_watts.is_some();
+    if has_split_display {
+        if let Some(w) = smc.pbwo_watts {
+            let w = w.max(0.0);
+            sub_sum += w;
+            has_sub = true;
+            out.push(PowerRail {
+                name: "Display Backlight".into(),
+                source: chip.to_owned(),
+                watts: w,
+                limit_watts: None,
+                category: PowerCategory::Display,
+            });
+        }
+        if let Some(w) = smc.pdcp_watts {
+            let w = w.max(0.0);
+            sub_sum += w;
+            has_sub = true;
+            out.push(PowerRail {
+                name: "Display Panel".into(),
+                source: chip.to_owned(),
+                watts: w,
+                limit_watts: None,
+                category: PowerCategory::Display,
+            });
+        }
+    } else if let Some(w) = smc.pdtp_watts {
+        let w = w.max(0.0);
+        sub_sum += w;
+        has_sub = true;
+        out.push(PowerRail {
+            name: "Display".into(),
+            source: chip.to_owned(),
+            watts: w,
+            limit_watts: None,
+            category: PowerCategory::Display,
+        });
+    }
+
+    let usb_w = if usb_c_power_watts.is_finite() && usb_c_power_watts >= 0.05 {
+        usb_c_power_watts.min(140.0)
+    } else {
+        0.0
+    };
+    if usb_w >= 0.05 {
+        out.push(PowerRail {
+            name: "USB-C Ports".into(),
+            source: "tps6598x".into(),
+            watts: usb_w,
+            limit_watts: None,
+            category: PowerCategory::System,
+        });
+    }
+
+    // Pick the best time-synchronized whole-system power rail:
+    // - On battery or AC-full (not actively charging): `SMC PPBR` (PPBUS) tracks `PPMC` & `PDTP`
+    //   without `PSTR`'s multi-second lag.
+    // - While actively charging on AC: `PSTR` excludes battery charging power, clamped up to at
+    //   least `sub_sum + usb_w` if `PSTR` lags a sudden burst.
+    let raw_total = if !on_ac {
+        smc.ppbr_watts
+            .filter(|&w| w >= 0.2)
+            .or_else(|| smc.pbat_watts.filter(|&w| w >= 0.2))
+            .or_else(|| smc.pstr_watts.filter(|&w| w >= 0.05))
+    } else if !charging {
+        smc.ppbr_watts
+            .filter(|&w| w >= 0.2)
+            .or_else(|| smc.pstr_watts.filter(|&w| w >= 0.05))
+    } else {
+        smc.pstr_watts
+            .filter(|&w| w >= 0.05)
+            .or_else(|| smc.ppbr_watts.filter(|&w| w >= 0.2))
+    };
+
+    if let Some(raw_sys) = raw_total {
+        let accounted = sub_sum + usb_w;
+        let total_sys = raw_sys.max(accounted);
+        out.push(PowerRail {
+            name: "Total System Power".into(),
+            source: chip.to_owned(),
+            watts: total_sys,
+            limit_watts: None,
+            category: PowerCategory::System,
+        });
+        if has_sub {
+            let io_w = (total_sys - accounted).max(0.0);
+            out.push(PowerRail {
+                name: "System & I/O".into(),
+                source: chip.to_owned(),
+                watts: io_w,
+                limit_watts: None,
+                category: PowerCategory::System,
+            });
+        }
+    }
+
+    if let Some(w) = smc.ac_input_watts
+        && w >= 0.05
+    {
+        out.push(PowerRail {
+            name: "AC Input Power".into(),
+            source: chip.to_owned(),
+            watts: w,
+            limit_watts: None,
+            category: PowerCategory::System,
+        });
+    }
+
+    out
+}
+
+fn read_display_brightness_pct() -> Option<f32> {
+    let entries = fs::read_dir("/sys/class/backlight").ok()?;
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let cur = fs::read_to_string(dir.join("brightness"))
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok());
+        let max = fs::read_to_string(dir.join("max_brightness"))
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok());
+        if let (Some(c), Some(m)) = (cur, max)
+            && m > 0.0
+        {
+            return Some(((c / m) * 100.0).clamp(0.0, 100.0));
+        }
+    }
+    None
+}
+
+/// Reads active USB-C port power (e.g. bus-powered SSDs, hubs, or accessories) from
+/// Type-C PD controllers such as `tps6598x-source-psy-*` when sourcing power.
+fn read_usb_c_port_power_watts() -> f32 {
+    let Ok(entries) = fs::read_dir("/sys/class/power_supply") else {
+        return 0.0;
+    };
+    let mut sum_w = 0.0f32;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.contains("tps6598x") && !name_str.contains("ucsi-source-psy") {
+            continue;
+        }
+        let dir = entry.path();
+        let online = fs::read_to_string(dir.join("online"))
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .unwrap_or(0);
+        // Only count bus-powered USB-C devices when not acting as the main AC charger input.
+        if online == 1 {
+            continue;
+        }
+        let uv = fs::read_to_string(dir.join("voltage_now"))
+            .ok()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .unwrap_or(0.0)
+            .abs();
+        let ua = fs::read_to_string(dir.join("current_now"))
+            .ok()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .unwrap_or(0.0)
+            .abs();
+        let w = (uv * ua / 1_000_000_000_000.0) as f32;
+        if w.is_finite() && (0.01..=100.0).contains(&w) {
+            sum_w += w;
+        }
+    }
+    sum_w
+}
+
+fn read_audio_playback_active() -> bool {
+    let Ok(cards) = fs::read_dir("/proc/asound") else {
+        return false;
+    };
+    for card in cards.flatten() {
+        let cname = card.file_name();
+        if !cname.to_string_lossy().starts_with("card") {
+            continue;
+        }
+        let Ok(pcms) = fs::read_dir(card.path()) else {
+            continue;
+        };
+        for pcm in pcms.flatten() {
+            if !pcm.file_name().to_string_lossy().starts_with("pcm") {
+                continue;
+            }
+            let Ok(subs) = fs::read_dir(pcm.path()) else {
+                continue;
+            };
+            for sub in subs.flatten() {
+                if !sub.file_name().to_string_lossy().starts_with("sub") {
+                    continue;
+                }
+                if let Ok(st) = fs::read_to_string(sub.path().join("status"))
+                    && st.contains("state: RUNNING")
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Additive component power rails in stable bottom-to-top stacking order (excluding whole-system
@@ -3253,6 +3474,9 @@ pub fn mock_hardware_snapshot() -> (HardwareSnapshot, HardwareHistory) {
             thermal_pressure: None,
             fans,
             mem_compression: MemoryCompressionInfo::default(),
+            display_brightness_pct: None,
+            usb_c_power_watts: 0.0,
+            audio_active: false,
         },
         history,
     )
@@ -3525,5 +3749,56 @@ mod tests {
         let norm = normalized_additive_power(&snap);
         let norm_sum: f32 = norm.iter().map(|(_, w)| *w).sum();
         assert!((norm_sum - 6.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn apple_smc_uses_ppbr_and_never_drops_system_io() {
+        // Replays live MacBook Neo E-core burst: lagging PSTR (2.26 W) < PPMC+Display (7.98 W),
+        // while synchronized PPBR (8.30 W) matches the actual battery draw cleanly.
+        let burst = AppleSmcPowerReadings {
+            pstr_watts: Some(2.262),
+            ppbr_watts: Some(8.297),
+            pbat_watts: Some(8.297),
+            ac_input_watts: Some(0.0),
+            ppmc_watts: Some(6.862),
+            pbwo_watts: Some(0.516),
+            pdcp_watts: Some(0.605),
+            pdtp_watts: Some(1.121),
+        };
+        let rails = build_apple_smc_rails("macsmc_hwmon", &burst, 0.0, false, false);
+        let find = |n: &str| rails.iter().find(|r| r.name == n).map(|r| r.watts);
+        assert!((find("Total System Power").unwrap() - 8.297).abs() < 0.01);
+        assert!((find("Apple SoC").unwrap() - 6.862).abs() < 0.01);
+        assert!((find("Display Backlight").unwrap() - 0.516).abs() < 0.01);
+        assert!((find("Display Panel").unwrap() - 0.605).abs() < 0.01);
+        let sys_io = find("System & I/O").expect("System & I/O must stay present");
+        assert!((sys_io - 0.314).abs() < 0.01);
+
+        // Even when total momentarily equals sub-rails (0.0 W residual) and backlight is 0%,
+        // neither System & I/O nor Display Backlight may disappear.
+        let zero_edge = AppleSmcPowerReadings {
+            pstr_watts: Some(2.0),
+            ppbr_watts: None,
+            pbat_watts: None,
+            ac_input_watts: None,
+            ppmc_watts: Some(1.5),
+            pbwo_watts: Some(0.0),
+            pdcp_watts: Some(0.6),
+            pdtp_watts: Some(0.6),
+        };
+        let rails2 = build_apple_smc_rails("macsmc_hwmon", &zero_edge, 0.0, true, true);
+        assert_eq!(
+            rails2.iter().find(|r| r.name == "Display Backlight").map(|r| r.watts),
+            Some(0.0)
+        );
+        assert_eq!(
+            rails2.iter().find(|r| r.name == "System & I/O").map(|r| r.watts),
+            Some(0.0)
+        );
+
+        // Bus-powered USB-C accessory breaks out cleanly from System & I/O.
+        let with_usb = build_apple_smc_rails("macsmc_hwmon", &burst, 0.20, false, false);
+        assert!((with_usb.iter().find(|r| r.name == "USB-C Ports").unwrap().watts - 0.20).abs() < 0.01);
+        assert!((with_usb.iter().find(|r| r.name == "System & I/O").unwrap().watts - 0.114).abs() < 0.01);
     }
 }

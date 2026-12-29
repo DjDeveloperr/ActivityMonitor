@@ -2,15 +2,17 @@
 //! power delivery, Thermal Profile + Top Energy Consumers, conditional PWM fan control, and
 //! subsystem-grouped Thermal Sensors.
 
-use cupertino_kit::{Theme, ic, icons, inset_divider, label, label_trunc, pill_badge, theme};
+use cupertino_kit::{
+    Theme, ic, icons, inset_divider, label, label_trunc, label_wrap, pill_badge, theme,
+};
 use rune::{Color, Cursor, El, ScrollSpec, TextStyle, col, el, row};
 
 use crate::hw::{
-    BatteryDetails, FanChannel, FanMode, PowerCategory, PowerRail, ThermalCategory, ThermalSensor,
-    additive_power_rails, normalized_additive_power,
+    BatteryDetails, FanChannel, FanMode, HardwareSnapshot, PowerCategory, PowerRail,
+    ThermalCategory, ThermalSensor, additive_power_rails, normalized_additive_power,
 };
 use crate::state::{ActivityApp, ChartId};
-use crate::sys::{ProcessInfo, ProcessKind};
+use crate::sys::{ProcessInfo, ProcessKind, format_rate};
 use crate::ui::charts;
 
 pub fn view(s: &ActivityApp, t: Theme) -> El {
@@ -162,7 +164,7 @@ pub fn view(s: &ActivityApp, t: Theme) -> El {
             mid = mid.child(thermal_profile_card(s, cpu_peak, gpu_peak, t));
         }
         if !top_energy.is_empty() {
-            mid = mid.child(top_energy_card(&top_energy, t));
+            mid = mid.child(top_energy_card(s, &top_energy, t));
         }
         inner = inner.child(mid);
     }
@@ -473,6 +475,12 @@ fn power_draw_hero(s: &ActivityApp, max_temp: f32, t: Theme) -> El {
                 )),
             );
 
+        let highlight_layer = s.selected_power_rail.as_deref().and_then(|sel| {
+            stacked_meta
+                .iter()
+                .position(|(rail, _, _)| rail.name == sel)
+        });
+
         let chart_el = if show_stacked {
             let layers: Vec<(Vec<f32>, Color)> = stacked_meta
                 .iter()
@@ -483,6 +491,7 @@ fn power_draw_hero(s: &ActivityApp, max_temp: f32, t: Theme) -> El {
                 ceiling,
                 if avg_w >= 0.1 { Some(avg_w) } else { None },
                 hover_idx,
+                highlight_layer,
                 t,
             )
         } else {
@@ -675,6 +684,7 @@ fn power_draw_hero(s: &ActivityApp, max_temp: f32, t: Theme) -> El {
         card = card
             .child(inset_divider(0.0, t))
             .child(subsystem_breakdown_footer(
+                s,
                 &additive,
                 &norm_map,
                 scrub_time.as_deref(),
@@ -786,14 +796,17 @@ impl SegBgExt for El {
 }
 
 fn subsystem_breakdown_footer(
+    s: &ActivityApp,
     rails: &[&PowerRail],
     norm_watts: &std::collections::HashMap<String, f32>,
     scrub_time: Option<&str>,
     t: Theme,
 ) -> El {
+    let hw = &s.hw;
     let watts_of = |r: &PowerRail| norm_watts.get(&r.name).copied().unwrap_or(r.watts);
     let shown: Vec<&PowerRail> = rails.iter().copied().take(5).collect();
     let sum: f32 = shown.iter().map(|r| watts_of(r)).sum::<f32>().max(0.1);
+    let selected = s.selected_power_rail.as_deref();
 
     let mut bar = row()
         .w_full()
@@ -812,21 +825,90 @@ fn subsystem_breakdown_footer(
         }
         let w = watts_of(rail);
         let share = w / sum;
-        bar = bar.child(el().grow(share.max(0.025)).h_full().fill(color));
+        let dimmed = selected.is_some_and(|sel| sel != rail.name);
+        if w > 0.005 || items.is_empty() {
+            bar = bar.child(
+                el().grow(share.max(0.02))
+                    .h_full()
+                    .fill(if dimmed { color.alpha(0.28) } else { color }),
+            );
+        }
         items.push((rail, color, w, share));
     }
 
-    // Balanced 2-column legend grid so labels & Watt readouts stay aligned with the bar edges
-    // and never crowd or clip on narrower laptop windows.
-    let mut legend_grid = col().w_full().gap(7.0);
+    // Balanced 2-column interactive legend grid: click any rail to highlight its band on the
+    // stacked Power Draw graph and inspect its live hardware contributors.
+    let mut legend_grid = col().w_full().gap(6.0);
     for pair in items.chunks(2) {
-        let mut r = row().w_full().gap(24.0).center_y();
+        let mut r = row().w_full().gap(16.0).center_y();
         for &(rail, color, w, share) in pair {
-            r = r.child(
-                row()
+            let is_sel = selected == Some(rail.name.as_str());
+            let dimmed = selected.is_some() && !is_sel;
+            let rail_name = rail.name.clone();
+            let sub_hint = rail_live_hint(rail, s);
+            let row_bg = if is_sel {
+                color.alpha(if t.dark { 0.14 } else { 0.10 })
+            } else {
+                Color::TRANSPARENT
+            };
+            let row_border = if is_sel {
+                color.alpha(if t.dark { 0.42 } else { 0.34 })
+            } else {
+                Color::TRANSPARENT
+            };
+
+            let name_block = if let Some(hint) = sub_hint {
+                col()
                     .grow(1.0)
                     .shrink()
                     .min_w(0.0)
+                    .gap(1.0)
+                    .child(label_trunc(
+                        short_rail_name(&rail.name),
+                        TextStyle::new(11.5, if is_sel { 600.0 } else { 500.0 }),
+                        if dimmed { t.text3 } else { t.text },
+                    ))
+                    .child(label_trunc(
+                        hint,
+                        TextStyle::new(10.0, 400.0).features("tnum"),
+                        t.text3,
+                    ))
+            } else {
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .child(label_trunc(
+                        short_rail_name(&rail.name),
+                        TextStyle::new(11.5, if is_sel { 600.0 } else { 500.0 }),
+                        if dimmed { t.text3 } else { t.text },
+                    ))
+            };
+
+            r = r.child(
+                row()
+                    .key(format!("pw-rail-{}", rail.name))
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .px(8.0)
+                    .py(5.0)
+                    .radius(8.0)
+                    .continuous_corners()
+                    .fill(row_bg)
+                    .border(t.hair, row_border)
+                    .hover(if is_sel { row_bg } else { t.hover })
+                    .cursor(Cursor::Pointer)
+                    .motion(theme::SNAP)
+                    .on_press(move |app: &mut ActivityApp| {
+                        if app.selected_power_rail.as_deref() == Some(rail_name.as_str()) {
+                            app.selected_power_rail = None;
+                        } else {
+                            app.selected_power_rail = Some(rail_name.clone());
+                            app.power_breakdown_graph = true;
+                        }
+                        app.dirty = true;
+                    })
                     .center_y()
                     .justify_between()
                     .gap(10.0)
@@ -837,17 +919,12 @@ fn subsystem_breakdown_footer(
                             .min_w(0.0)
                             .center_y()
                             .gap(7.0)
-                            .child(el().size(7.0, 7.0).radius(3.5).fill(color))
                             .child(
-                                label_trunc(
-                                    short_rail_name(&rail.name),
-                                    TextStyle::new(11.5, 500.0),
-                                    t.text2,
-                                )
-                                .grow(1.0)
-                                .shrink()
-                                .min_w(0.0),
-                            ),
+                                el().size(7.0, 7.0)
+                                    .radius(3.5)
+                                    .fill(if dimmed { color.alpha(0.35) } else { color }),
+                            )
+                            .child(name_block),
                     )
                     .child(
                         row()
@@ -856,7 +933,7 @@ fn subsystem_breakdown_footer(
                             .child(label(
                                 format!("{w:.1} W"),
                                 TextStyle::new(11.5, 600.0).features("tnum"),
-                                t.text,
+                                if dimmed { t.text3 } else { t.text },
                             ))
                             .child(label(
                                 format!("{:.0}%", share * 100.0),
@@ -872,13 +949,20 @@ fn subsystem_breakdown_footer(
         legend_grid = legend_grid.child(r);
     }
 
+    let detail_panel = selected.and_then(|sel| {
+        items
+            .iter()
+            .find(|(rail, _, _, _)| rail.name == sel)
+            .map(|&(rail, color, w, share)| rail_contributor_drawer(rail, color, w, share, s, hw, t))
+    });
+
     let footer_bg = if t.dark {
         Color::BLACK.alpha(0.14)
     } else {
         Color::srgba(0xFAFA_FCFF)
     };
 
-    col()
+    let mut out = col()
         .w_full()
         .px(20.0)
         .py(14.0)
@@ -892,6 +976,12 @@ fn subsystem_breakdown_footer(
             ));
             if let Some(ago) = scrub_time {
                 title_row = title_row.child(pill_badge(ago, t.accent, 0.16).key("pw-brk-ago"));
+            } else if selected.is_none() {
+                title_row = title_row.child(label(
+                    "Click a rail to highlight",
+                    TextStyle::new(10.0, 400.0),
+                    t.text3,
+                ));
             }
             row()
                 .w_full()
@@ -905,7 +995,223 @@ fn subsystem_breakdown_footer(
                 ))
         })
         .child(bar)
-        .child(legend_grid)
+        .child(legend_grid);
+
+    if let Some(drawer) = detail_panel {
+        out = out.child(drawer);
+    }
+    out
+}
+
+fn rail_live_hint(rail: &PowerRail, s: &ActivityApp) -> Option<String> {
+    let hw = &s.hw;
+    match rail.name.as_str() {
+        "Apple SoC" => {
+            let mut parts = vec![format!("CPU {:.0}%", s.snapshot.cpu_total_pct)];
+            if let Some(gpu) = hw.gpus.first() {
+                parts.push(format!("GPU {:.0}%", gpu.util_pct));
+            }
+            parts.push("Unified Memory".into());
+            Some(parts.join(" · "))
+        }
+        "Display Backlight" => Some(match hw.display_brightness_pct {
+            Some(pct) => format!("Panel brightness {:.0}%", pct),
+            None => "LED backlight rail".into(),
+        }),
+        "Display Panel" => Some("TCON & panel controller".into()),
+        "USB-C Ports" => Some("Bus-powered Type-C devices".into()),
+        "System & I/O" => Some(system_io_summary_line(hw)),
+        _ => None,
+    }
+}
+
+fn system_io_summary_line(hw: &HardwareSnapshot) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(wifi) = hw.nets.iter().find(|n| n.kind == "Wi-Fi" && n.state == "up") {
+        let rate = wifi.rx_rate + wifi.tx_rate;
+        if rate >= 1024.0 {
+            parts.push(format!("Wi-Fi {}", format_rate(rate)));
+        } else {
+            parts.push("Wi-Fi Idle".into());
+        }
+    }
+    let disk_rate: f64 = hw.disks.iter().map(|d| d.read_rate + d.write_rate).sum();
+    if disk_rate >= 1024.0 {
+        parts.push(format!("SSD {}", format_rate(disk_rate)));
+    } else if !hw.disks.is_empty() {
+        parts.push("SSD Idle".into());
+    }
+    if hw.audio_active {
+        parts.push("Audio Active".into());
+    }
+    parts.push("Board VR & HID".into());
+    parts.join(" · ")
+}
+
+fn rail_contributor_drawer(
+    rail: &PowerRail,
+    color: Color,
+    watts: f32,
+    share: f32,
+    s: &ActivityApp,
+    hw: &HardwareSnapshot,
+    t: Theme,
+) -> El {
+    let drawer_bg = if t.dark {
+        Color::WHITE.alpha(0.035)
+    } else {
+        Color::BLACK.alpha(0.025)
+    };
+    let drawer_border = color.alpha(if t.dark { 0.28 } else { 0.22 });
+
+    let mut chips: Vec<(&str, String)> = Vec::new();
+    let note: String;
+
+    match rail.name.as_str() {
+        "System & I/O" => {
+            if let Some(wifi) = hw.nets.iter().find(|n| n.kind == "Wi-Fi") {
+                let rate = wifi.rx_rate + wifi.tx_rate;
+                let st = if wifi.state != "up" {
+                    "Off".into()
+                } else if rate >= 1024.0 {
+                    format!("Active · {}", format_rate(rate))
+                } else {
+                    "Connected · Idle".into()
+                };
+                chips.push(("Wi-Fi / Radio", st));
+            }
+            if let Some(disk) = hw.disks.first() {
+                let rate = disk.read_rate + disk.write_rate;
+                let temp = disk
+                    .temp_c
+                    .map(|c| format!(" · {c:.0}°C"))
+                    .unwrap_or_default();
+                let st = if rate >= 1024.0 {
+                    format!("{}{}", format_rate(rate), temp)
+                } else {
+                    format!("Idle{temp}")
+                };
+                chips.push(("NVMe Storage", st));
+            }
+            chips.push((
+                "USB-C Ports",
+                if hw.usb_c_power_watts >= 0.05 {
+                    format!("{:.2} W active", hw.usb_c_power_watts)
+                } else {
+                    "0.0 W (no bus draw)".into()
+                },
+            ));
+            chips.push((
+                "Audio & HID",
+                if hw.audio_active {
+                    "Audio playing · Trackpad/KB".into()
+                } else {
+                    "Audio idle · Trackpad/KB".into()
+                },
+            ));
+            note = "Apple SMC meters non-SoC/display board rails as one combined PPBUS residual (Wi-Fi/BT, NVMe, USB-C controllers, audio amps, HID, and regulator losses).".into();
+        }
+        "Apple SoC" => {
+            chips.push((
+                "CPU Load",
+                format!("{:.1}% · {:.2} GHz", s.snapshot.cpu_total_pct, hw.cpu.cur_ghz),
+            ));
+            if let Some(gpu) = hw.gpus.first() {
+                let clk = gpu
+                    .core_clock_mhz
+                    .map(|m| format!(" · {m} MHz"))
+                    .unwrap_or_default();
+                chips.push(("GPU Load", format!("{:.0}%{clk}", gpu.util_pct)));
+            }
+            let used_gb = s.snapshot.mem_used as f64 / 1_073_741_824.0;
+            let total_gb = s.snapshot.mem_total as f64 / 1_073_741_824.0;
+            chips.push(("Unified Memory", format!("{used_gb:.1} / {total_gb:.1} GB")));
+            note = "Master PMIC rail (SMC PPMC) powering CPU P/E clusters, integrated GPU, unified LPDDR memory, and media engines.".into();
+        }
+        "Display Backlight" => {
+            if let Some(pct) = hw.display_brightness_pct {
+                chips.push(("Brightness", format!("{pct:.0}%")));
+            }
+            chips.push(("Share of Draw", format!("{:.0}% ({watts:.1} W)", share * 100.0)));
+            note = "Panel LED backlight rail (SMC PBwo). Reducing display brightness directly lowers this band.".into();
+        }
+        "Display Panel" => {
+            chips.push(("Panel Draw", format!("{watts:.2} W")));
+            chips.push(("Share of Draw", format!("{:.0}%", share * 100.0)));
+            note = "Display timing controller (TCON) and active pixel driver electronics (SMC PDCP).".into();
+        }
+        _ => {
+            chips.push(("Live Draw", format!("{watts:.2} W")));
+            chips.push(("Share", format!("{:.0}%", share * 100.0)));
+            chips.push(("Sensor", rail.source.clone()));
+            note = "Highlighted on the Power Draw oscilloscope. Click again to show all bands equally.".into();
+        }
+    }
+
+    let mut chip_row = row().w_full().gap(10.0);
+    for (k, v) in chips {
+        chip_row = chip_row.child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(label(k, TextStyle::new(9.5, 600.0), t.text3))
+                .child(label_trunc(
+                    v,
+                    TextStyle::new(11.0, 500.0).features("tnum"),
+                    t.text,
+                )),
+        );
+    }
+
+    col()
+        .key(format!("pw-rail-detail-{}", rail.name))
+        .w_full()
+        .px(12.0)
+        .py(10.0)
+        .gap(8.0)
+        .radius(10.0)
+        .continuous_corners()
+        .fill(drawer_bg)
+        .border(t.hair, drawer_border)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .child(
+                    row()
+                        .center_y()
+                        .gap(6.0)
+                        .child(el().size(7.0, 7.0).radius(3.5).fill(color))
+                        .child(label(
+                            format!(
+                                "{} · {:.2} W ({:.0}%)",
+                                short_rail_name(&rail.name),
+                                watts,
+                                share * 100.0
+                            ),
+                            TextStyle::new(11.0, 600.0).features("tnum"),
+                            t.text,
+                        )),
+                )
+                .child(
+                    el().key("pw-rail-clear")
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(5.0)
+                        .hover(t.hover)
+                        .cursor(Cursor::Pointer)
+                        .on_press(|app: &mut ActivityApp| {
+                            app.selected_power_rail = None;
+                            app.dirty = true;
+                        })
+                        .child(label("Clear", TextStyle::new(10.0, 500.0), t.text3)),
+                ),
+        )
+        .child(chip_row)
+        .child(label_wrap(note, TextStyle::new(10.0, 400.0), t.text3))
 }
 
 fn battery_delivery_footer(bat: &BatteryDetails, total_w: f32, t: Theme) -> El {
@@ -1174,7 +1480,7 @@ fn thermal_profile_card(s: &ActivityApp, cpu_peak: f32, gpu_peak: f32, t: Theme)
         .child(
             row()
                 .w_full()
-                .h(148.0)
+                .h(184.0)
                 .px(8.0)
                 .py(6.0)
                 .gap(6.0)
@@ -1215,7 +1521,7 @@ fn top_energy_processes(procs: &[ProcessInfo], limit: usize) -> Vec<&ProcessInfo
     ranked
 }
 
-fn top_energy_card(procs: &[&ProcessInfo], t: Theme) -> El {
+fn top_energy_card(s: &ActivityApp, procs: &[&ProcessInfo], t: Theme) -> El {
     let (bg, border) = card_surface(t);
     let track_bg = if t.dark {
         Color::WHITE.alpha(0.075)
@@ -1226,9 +1532,37 @@ fn top_energy_card(procs: &[&ProcessInfo], t: Theme) -> El {
         .first()
         .map(|p| p.energy_impact.max(10.0))
         .unwrap_or(10.0);
+    let total_impact: f32 = s.processes.iter().map(|p| p.energy_impact).sum();
 
-    let mut list = col().w_full().gap(2.0);
-    for p in procs {
+    // Compute rail wattage (Apple SoC / CPU Package) for proportional ~W attribution hints.
+    let compute_watts: Option<f32> = normalized_additive_power(&s.hw)
+        .into_iter()
+        .find(|(name, _)| name == "Apple SoC" || name == "CPU Package")
+        .map(|(_, w)| w)
+        .filter(|&w| w >= 0.2);
+
+    // Dominant hardware power consumer pill (e.g. "Top: Display Backlight · 47%").
+    let top_hw_pill = {
+        let norm = normalized_additive_power(&s.hw);
+        let sum: f32 = norm.iter().map(|(_, w)| *w).sum();
+        if sum >= 0.2 {
+            norm.into_iter()
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(name, w)| {
+                    let pct = (w / sum * 100.0).round();
+                    pill_badge(
+                        format!("Top: {} · {pct:.0}%", short_rail_name(&name)),
+                        t.orange,
+                        0.14,
+                    )
+                })
+        } else {
+            None
+        }
+    };
+
+    let mut list = col().w_full().gap(3.0);
+    for (rank, p) in procs.iter().enumerate() {
         let pid = p.pid;
         let frac = (p.energy_impact / max_impact).clamp(0.04, 1.0);
         let bar_col = if p.energy_impact >= 35.0 {
@@ -1245,40 +1579,80 @@ fn top_energy_card(procs: &[&ProcessInfo], t: Theme) -> El {
             ProcessKind::Kernel => (&icons::CPU, t.text3),
         };
 
+        // Honest live reason showing WHY this process is drawing energy.
+        let mut drivers: Vec<String> = Vec::new();
+        if p.cpu_pct >= 0.2 {
+            drivers.push(format!("CPU {:.1}%", p.cpu_pct));
+        }
+        let io_rate = p.disk_read_rate + p.disk_write_rate;
+        if io_rate >= 10_240.0 {
+            drivers.push(format!("Disk {}", format_rate(io_rate)));
+        }
+        if let Some(cw) = compute_watts
+            && total_impact >= 1.0
+        {
+            let est_w = cw * (p.energy_impact / total_impact);
+            if est_w >= 0.05 {
+                drivers.push(format!("~{est_w:.1} W"));
+            }
+        }
+        if drivers.is_empty() {
+            drivers.push(format!("{} threads", p.threads));
+        }
+        let driver_str = drivers.join(" · ");
+        let is_top = rank == 0 && p.energy_impact >= 4.0;
+        let row_fill = if is_top {
+            bar_col.alpha(if t.dark { 0.08 } else { 0.06 })
+        } else {
+            Color::TRANSPARENT
+        };
+
         list = list.child(
             row()
                 .key(format!("pwr-energy-proc-{pid}"))
                 .w_full()
-                .h(28.0)
+                .py(5.0)
                 .px(8.0)
                 .gap(9.0)
                 .center_y()
-                .radius(6.5)
+                .radius(7.0)
                 .continuous_corners()
+                .fill(row_fill)
                 .hover(t.hover)
                 .cursor(Cursor::Pointer)
-                .on_press(move |s: &mut ActivityApp| {
-                    s.selected_pid = Some(pid);
-                    s.inspector_open = true;
-                    s.dirty = true;
+                .on_press(move |app: &mut ActivityApp| {
+                    app.selected_pid = Some(pid);
+                    app.inspector_open = true;
+                    app.dirty = true;
                 })
                 .child(
-                    el().size(17.0, 17.0)
-                        .radius(4.0)
+                    el().size(18.0, 18.0)
+                        .radius(4.5)
                         .continuous_corners()
                         .center()
                         .fill(tint.alpha(if t.dark { 0.16 } else { 0.11 }))
                         .child(ic(sym, 10.5, tint)),
                 )
                 .child(
-                    label_trunc(&p.name, TextStyle::new(12.0, 500.0), t.text)
+                    col()
                         .grow(1.0)
                         .shrink()
-                        .min_w(0.0),
+                        .min_w(0.0)
+                        .gap(1.0)
+                        .child(label_trunc(
+                            &p.name,
+                            TextStyle::new(12.0, if is_top { 600.0 } else { 500.0 }),
+                            t.text,
+                        ))
+                        .child(label_trunc(
+                            driver_str,
+                            TextStyle::new(10.0, 400.0).features("tnum"),
+                            t.text3,
+                        )),
                 )
                 .child(
                     row()
-                        .w(68.0)
+                        .w(62.0)
                         .h(5.0)
                         .radius(2.5)
                         .fill(track_bg)
@@ -1287,10 +1661,10 @@ fn top_energy_card(procs: &[&ProcessInfo], t: Theme) -> El {
                         .child(el().grow((1.0 - frac).max(0.001)).h_full()),
                 )
                 .child(
-                    row().w(40.0).justify_end().child(label(
+                    row().w(38.0).justify_end().child(label(
                         format!("{:.1}", p.energy_impact),
                         TextStyle::new(11.5, 600.0).features("tnum"),
-                        t.text2,
+                        if is_top { bar_col } else { t.text2 },
                     )),
                 ),
         );
@@ -1313,12 +1687,16 @@ fn top_energy_card(procs: &[&ProcessInfo], t: Theme) -> El {
                 .w_full()
                 .center_y()
                 .justify_between()
+                .gap(8.0)
                 .child(label(
-                    "ENERGY IMPACT",
+                    "ENERGY CONSUMERS",
                     TextStyle::new(10.5, 600.0),
                     t.text3,
                 ))
-                .child(label("Top active processes", theme::CAPTION, t.text3)),
+                .child(match top_hw_pill {
+                    Some(p) => p,
+                    None => label("Top active processes", theme::CAPTION, t.text3),
+                }),
         )
         .child(list)
 }
@@ -1732,7 +2110,17 @@ fn rail_color(r: &PowerRail, gpu_seen: usize, t: Theme) -> Color {
                 t.teal
             }
         }
-        PowerCategory::System => t.green,
+        PowerCategory::System => {
+            if r.name.contains("USB-C") {
+                if t.dark {
+                    Color::srgba(0xBF5A_F2FF)
+                } else {
+                    Color::srgba(0xAF52_DEFF)
+                }
+            } else {
+                t.green
+            }
+        }
     }
 }
 
