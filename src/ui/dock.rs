@@ -48,7 +48,7 @@ pub fn view(s: &ActivityApp, t: Theme) -> El {
                 .child(right),
         );
 
-    docked_pane(body, Side::Top, false, t)
+    docked_pane(body, Side::Top, false, t.solid_chrome())
 }
 
 fn cpu_dock(s: &ActivityApp, t: Theme) -> (El, El, El) {

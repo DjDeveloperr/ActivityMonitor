@@ -10,12 +10,13 @@ pub mod sidebar;
 pub mod table;
 pub mod toolbar;
 
-use cupertino_kit::{Theme, toast_capsule};
+use cupertino_kit::{CupertinoCxExt, Theme, toast_capsule};
 use rune::{Color, Cx, El, col, el, row};
 
 use crate::state::{ActivityApp, Page};
 
 pub fn view(s: &ActivityApp, cx: &mut Cx<ActivityApp>) -> El {
+    let zoom = cx.apply_system_scale();
     let dark = s.prefs.appearance.is_dark(cx.system_dark());
     let glass_live = s.glass_top.plugin_alive() && !cx.system_reduced_transparency();
     let mut t = Theme::resolve_with_glass(dark, cx.env().scale, s.prefs.accent, glass_live);
@@ -30,7 +31,7 @@ pub fn view(s: &ActivityApp, cx: &mut Cx<ActivityApp>) -> El {
         s.glass_bottom.clear();
     } else {
         s.glass_top
-            .sync_sidebar(win_w, win_h, sidebar::SIDEBAR_W, is_light);
+            .sync_sidebar_zoomed(win_w, win_h, sidebar::SIDEBAR_W, zoom, is_light);
         s.glass_bottom.clear();
     }
 
@@ -65,6 +66,7 @@ pub fn view(s: &ActivityApp, cx: &mut Cx<ActivityApp>) -> El {
                 .shrink()
                 .min_w(0.0)
                 .h_full()
+                .fill(t.bg)
                 .child(content),
         );
 
