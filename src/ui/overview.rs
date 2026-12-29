@@ -31,9 +31,9 @@ pub fn view(s: &ActivityApp, t: Theme) -> El {
                 .child(label("Overview", TextStyle::new(22.0, 700.0), t.text))
                 .child(label_trunc(
                     format!(
-                        "{}  ·  {} GB Memory  ·  {} Processes",
+                        "{}  ·  {} Memory  ·  {} Processes",
                         hw.cpu.model,
-                        ((snap.mem_total as f64) / 1_073_741_824.0).round() as u64,
+                        short_gb(snap.mem_total),
                         snap.process_count,
                     ),
                     TextStyle::new(12.5, 400.0).features("tnum"),
@@ -79,14 +79,22 @@ pub fn view(s: &ActivityApp, t: Theme) -> El {
     } else {
         snap.freq_ghz
     };
+    let cpu_primary = if hw.cpu.perf_cores > 0 && hw.cpu.eff_cores > 0 {
+        format!(
+            "{cpu_ghz:.2} GHz · {}P/{}E",
+            hw.cpu.perf_cores, hw.cpu.eff_cores
+        )
+    } else {
+        format!("{cpu_ghz:.2} GHz · {:.2}", snap.load_avg[0])
+    };
     let cpu_ring = hero_gauge_cell(
         "ov-ring-cpu",
         "Processor",
         "TOTAL",
         format!("{:.0}%", snap.cpu_total_pct),
-        format!("{cpu_ghz:.2} GHz  ·  Load {:.2}", snap.load_avg[0]),
+        cpu_primary,
         format!("User {:.0}% · Sys {:.0}%", snap.cpu_user_pct, snap.cpu_sys_pct),
-        charts::gauge_ring(snap.cpu_user_pct, snap.cpu_sys_pct, t.blue, t.red, 8.5, t),
+        charts::gauge_ring(snap.cpu_user_pct, snap.cpu_sys_pct, t.blue, t.red, 7.5, t),
         t,
     )
     .on_press(|s: &mut ActivityApp| s.open_perf_device(PerfDevice::Cpu));
@@ -101,16 +109,12 @@ pub fn view(s: &ActivityApp, t: Theme) -> El {
     let mc = &hw.mem_compression;
     let mem_secondary = if mc.compressed_pool_bytes > 0 {
         format!(
-            "Compressed {} · Swap {}",
+            "Comp {} · Swap {}",
             format_bytes(mc.compressed_pool_bytes),
             format_bytes(snap.swap_used)
         )
     } else if mc.pagerd_active && snap.swap_used == 0 {
-        if !mc.compressor.is_empty() {
-            format!("zswap ({}) · Dynamic Swap", mc.compressor)
-        } else {
-            "Dynamic Swap Ready".into()
-        }
+        "zswap · Dynamic".into()
     } else {
         format!("Swap {}", format_bytes(snap.swap_used))
     };
@@ -120,13 +124,9 @@ pub fn view(s: &ActivityApp, t: Theme) -> El {
         "Memory",
         "USED",
         format!("{:.0}%", snap.mem_pressure_pct),
-        format!(
-            "{} / {}",
-            short_gb(snap.mem_used),
-            short_gb(snap.mem_total)
-        ),
+        short_gb_pair(snap.mem_used, snap.mem_total),
         mem_secondary,
-        charts::gauge_ring(snap.mem_pressure_pct, 0.0, mem_col, mem_col, 8.5, t),
+        charts::gauge_ring(snap.mem_pressure_pct, 0.0, mem_col, mem_col, 7.5, t),
         t,
     )
     .on_press(|s: &mut ActivityApp| s.open_perf_device(PerfDevice::Memory));
@@ -134,18 +134,14 @@ pub fn view(s: &ActivityApp, t: Theme) -> El {
     let gpu_ring = if let Some(g) = hw.gpus.first() {
         let gid = g.id.clone();
         let detail_1 = if g.vram_total_bytes > 0 {
-            format!(
-                "{}{} / {}",
-                if g.unified_memory { "Unified " } else { "" },
-                short_gb(g.vram_used_bytes),
-                short_gb(g.vram_total_bytes)
-            )
+            short_gb_pair(g.vram_used_bytes, g.vram_total_bytes)
         } else {
             g.driver.clone()
         };
+        let gpu_label = short_gpu_compact(&g.name);
         let detail_2 = match g.temp_c {
-            Some(tc) => format!("{} · {tc:.0}°C", short_gpu(&g.name)),
-            None => short_gpu(&g.name).to_owned(),
+            Some(tc) => format!("{gpu_label} · {tc:.0}°C"),
+            None => gpu_label.to_owned(),
         };
         let util_label = if g.util_pct > 0.05 && g.util_pct < 10.0 {
             format!("{:.1}%", g.util_pct)
@@ -159,7 +155,7 @@ pub fn view(s: &ActivityApp, t: Theme) -> El {
             util_label,
             detail_1,
             detail_2,
-            charts::gauge_ring(g.util_pct, 0.0, t.indigo, t.indigo, 8.5, t),
+            charts::gauge_ring(g.util_pct, 0.0, t.indigo, t.indigo, 7.5, t),
             t,
         )
         .on_press(move |s: &mut ActivityApp| s.open_perf_device(PerfDevice::Gpu(gid.clone())))
@@ -171,7 +167,7 @@ pub fn view(s: &ActivityApp, t: Theme) -> El {
             "—".into(),
             "Unavailable".into(),
             "No GPU telemetry".into(),
-            charts::gauge_ring(0.0, 0.0, t.indigo, t.indigo, 8.5, t),
+            charts::gauge_ring(0.0, 0.0, t.indigo, t.indigo, 7.5, t),
             t,
         )
     };
@@ -242,7 +238,7 @@ fn hero_gauge_cell(
     t: Theme,
 ) -> El {
     let ring_box = el()
-        .size(92.0, 92.0)
+        .size(78.0, 78.0)
         .child(ring_el)
         .child(
             pin_fill(col())
@@ -250,10 +246,10 @@ fn hero_gauge_cell(
                 .gap(1.0)
                 .child(label(
                     center_val,
-                    TextStyle::new(20.0, 700.0).features("tnum"),
+                    TextStyle::new(18.5, 700.0).features("tnum"),
                     t.text,
                 ))
-                .child(label(center_sub, TextStyle::new(9.0, 600.0), t.text3)),
+                .child(label(center_sub, TextStyle::new(8.5, 600.0), t.text3)),
         );
 
     row()
@@ -261,9 +257,9 @@ fn hero_gauge_cell(
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .px(16.0)
+        .px(10.0)
         .py(4.0)
-        .gap(14.0)
+        .gap(11.0)
         .center_y()
         .radius(10.0)
         .continuous_corners()
@@ -447,7 +443,7 @@ fn strip_cell(
         .shrink()
         .min_w(0.0)
         .h_full()
-        .px(14.0)
+        .px(12.0)
         .justify_center()
         .gap(2.0)
         .hover(t.hover)
@@ -457,16 +453,25 @@ fn strip_cell(
                 .w_full()
                 .center_y()
                 .justify_between()
+                .gap(6.0)
                 .child(
                     row()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
                         .center_y()
                         .gap(5.0)
                         .child(el().size(5.5, 5.5).radius(2.75).fill(dot))
-                        .child(label(kicker, TextStyle::new(10.0, 600.0), t.text3)),
+                        .child(
+                            label_trunc(kicker, TextStyle::new(9.5, 600.0), t.text3)
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0),
+                        ),
                 )
                 .child(label(
                     val,
-                    TextStyle::new(13.5, 600.0).features("tnum"),
+                    TextStyle::new(13.0, 600.0).features("tnum"),
                     t.text,
                 )),
         )
@@ -727,8 +732,19 @@ fn short_gb(bytes: u64) -> String {
     format!("{:.1} GB", bytes as f64 / 1_073_741_824.0)
 }
 
-fn short_gpu(name: &str) -> &str {
-    name.strip_prefix("NVIDIA GeForce ")
+fn short_gb_pair(used: u64, total: u64) -> String {
+    format!(
+        "{:.1} / {:.1} GB",
+        used as f64 / 1_073_741_824.0,
+        total as f64 / 1_073_741_824.0
+    )
+}
+
+fn short_gpu_compact(name: &str) -> &str {
+    let s = name
+        .strip_prefix("NVIDIA GeForce ")
         .or_else(|| name.strip_prefix("AMD Radeon "))
-        .unwrap_or(name)
+        .or_else(|| name.strip_prefix("Apple "))
+        .unwrap_or(name);
+    s.strip_suffix(" GPU").unwrap_or(s)
 }

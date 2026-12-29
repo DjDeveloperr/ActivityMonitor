@@ -22,15 +22,31 @@ pub fn view(s: &ActivityApp, t: Theme) -> El {
         .key("telemetry-dock")
         .w_full()
         .h(DOCK_H)
-        .px(20.0)
+        .px(16.0)
         .py(14.0)
-        .gap(18.0)
+        .gap(14.0)
         .center_y()
-        .child(col().w(232.0).h_full().justify_center().child(left))
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .h_full()
+                .justify_center()
+                .child(left),
+        )
         .child(v_divider(t))
-        .child(el().grow(1.0).shrink().min_w(200.0).h_full().child(center))
+        .child(el().grow(1.1).shrink().min_w(130.0).h_full().child(center))
         .child(v_divider(t))
-        .child(col().w(244.0).h_full().justify_center().child(right));
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .h_full()
+                .justify_center()
+                .child(right),
+        );
 
     docked_pane(body, Side::Top, false, t)
 }
@@ -60,10 +76,18 @@ fn cpu_dock(s: &ActivityApp, t: Theme) -> (El, El, El) {
         ))
         .child(stat_row_plain(
             "Cores",
-            if snap.freq_ghz > 0.1 {
-                format!("{} · {:.2} GHz", snap.core_count, snap.freq_ghz)
-            } else {
-                format!("{}", snap.core_count)
+            {
+                let cpu = &s.hw.cpu;
+                let core_str = if cpu.perf_cores > 0 && cpu.eff_cores > 0 {
+                    format!("{}P/{}E", cpu.perf_cores, cpu.eff_cores)
+                } else {
+                    format!("{}", snap.core_count)
+                };
+                if snap.freq_ghz > 0.1 {
+                    format!("{core_str} · {:.2} GHz", snap.freq_ghz)
+                } else {
+                    core_str
+                }
             },
             t,
         ));
@@ -83,7 +107,7 @@ fn cpu_dock(s: &ActivityApp, t: Theme) -> (El, El, El) {
         .child(stat_row_plain(
             "Load Avg",
             format!(
-                "{:.2}  {:.2}  {:.2}",
+                "{:.2} {:.2} {:.2}",
                 snap.load_avg[0], snap.load_avg[1], snap.load_avg[2]
             ),
             t,

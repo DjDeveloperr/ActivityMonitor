@@ -643,7 +643,9 @@ fn subsystem_breakdown_footer(
     t: Theme,
 ) -> El {
     let watts_of = |r: &PowerRail| norm_watts.get(&r.name).copied().unwrap_or(r.watts);
-    let sum: f32 = rails.iter().map(|r| watts_of(r)).sum::<f32>().max(0.1);
+    let shown: Vec<&PowerRail> = rails.iter().copied().take(5).collect();
+    let sum: f32 = shown.iter().map(|r| watts_of(r)).sum::<f32>().max(0.1);
+
     let mut bar = row()
         .w_full()
         .h(9.0)
@@ -652,9 +654,9 @@ fn subsystem_breakdown_footer(
         .continuous_corners()
         .clip_rounded(4.5);
 
-    let mut legend = row().w_full().gap(16.0).center_y();
+    let mut items: Vec<(&PowerRail, Color, f32, f32)> = Vec::with_capacity(shown.len());
     let mut gpu_seen = 0usize;
-    for rail in rails.iter().take(5) {
+    for rail in shown {
         let color = rail_color(rail, gpu_seen, t);
         if rail.category == PowerCategory::Gpu {
             gpu_seen += 1;
@@ -662,22 +664,63 @@ fn subsystem_breakdown_footer(
         let w = watts_of(rail);
         let share = w / sum;
         bar = bar.child(el().grow(share.max(0.025)).h_full().fill(color));
-        legend = legend.child(
-            row()
-                .center_y()
-                .gap(6.0)
-                .child(el().size(7.0, 7.0).radius(3.5).fill(color))
-                .child(label_trunc(
-                    short_rail_name(&rail.name),
-                    TextStyle::new(11.5, 500.0),
-                    t.text2,
-                ))
-                .child(label(
-                    format!("{w:.1} W ({:.0}%)", share * 100.0),
-                    TextStyle::new(11.5, 600.0).features("tnum"),
-                    t.text,
-                )),
-        );
+        items.push((rail, color, w, share));
+    }
+
+    // Balanced 2-column legend grid so labels & Watt readouts stay aligned with the bar edges
+    // and never crowd or clip on narrower laptop windows.
+    let mut legend_grid = col().w_full().gap(7.0);
+    for pair in items.chunks(2) {
+        let mut r = row().w_full().gap(24.0).center_y();
+        for &(rail, color, w, share) in pair {
+            r = r.child(
+                row()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .center_y()
+                    .justify_between()
+                    .gap(10.0)
+                    .child(
+                        row()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .center_y()
+                            .gap(7.0)
+                            .child(el().size(7.0, 7.0).radius(3.5).fill(color))
+                            .child(
+                                label_trunc(
+                                    short_rail_name(&rail.name),
+                                    TextStyle::new(11.5, 500.0),
+                                    t.text2,
+                                )
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .center_y()
+                            .gap(6.0)
+                            .child(label(
+                                format!("{w:.1} W"),
+                                TextStyle::new(11.5, 600.0).features("tnum"),
+                                t.text,
+                            ))
+                            .child(label(
+                                format!("{:.0}%", share * 100.0),
+                                TextStyle::new(11.0, 500.0).features("tnum"),
+                                t.text3,
+                            )),
+                    ),
+            );
+        }
+        if pair.len() == 1 {
+            r = r.child(el().grow(1.0).shrink().min_w(0.0));
+        }
+        legend_grid = legend_grid.child(r);
     }
 
     let footer_bg = if t.dark {
@@ -709,7 +752,7 @@ fn subsystem_breakdown_footer(
                 )),
         )
         .child(bar)
-        .child(legend)
+        .child(legend_grid)
 }
 
 fn battery_delivery_footer(bat: &BatteryDetails, total_w: f32, t: Theme) -> El {

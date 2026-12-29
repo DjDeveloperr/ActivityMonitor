@@ -41,9 +41,11 @@ pub fn processes_bar(s: &ActivityApp, t: Theme) -> El {
     });
 
     let left = row()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
         .center_y()
         .gap(4.0)
-        .w(210.0)
         .child(quit_btn)
         .child(info_btn)
         .child(el().w(t.hair).h(15.0).mx(4.0).fill(t.sep))
@@ -51,31 +53,38 @@ pub fn processes_bar(s: &ActivityApp, t: Theme) -> El {
 
     let tabs = tab_segmented_control(s.tab, t);
 
-    let search = row().w(210.0).justify_end().center_y().child(
-        el().w(182.0).child(search_field(
-            "am-search",
-            "am-search-input",
-            "am-search-clear",
-            "Filter processes",
-            &s.search,
-            |s: &mut ActivityApp| {
-                s.dirty = true;
-                &mut s.search
-            },
-            |s: &mut ActivityApp| {
-                s.search.clear();
-                s.ensure_valid_selection();
-                s.dirty = true;
-            },
-            t,
-        )),
-    );
+    let search = row()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .justify_end()
+        .center_y()
+        .child(
+            el().w_full().max_w(182.0).min_w(110.0).child(search_field(
+                "am-search",
+                "am-search-input",
+                "am-search-clear",
+                "Filter processes",
+                &s.search,
+                |s: &mut ActivityApp| {
+                    s.dirty = true;
+                    &mut s.search
+                },
+                |s: &mut ActivityApp| {
+                    s.search.clear();
+                    s.ensure_valid_selection();
+                    s.dirty = true;
+                },
+                t,
+            )),
+        );
 
     row()
         .key("processes-toolbar")
         .w_full()
         .h(TOOLBAR_H)
-        .px(16.0)
+        .px(14.0)
+        .gap(10.0)
         .center_y()
         .justify_between()
         .fill(bar_bg)
