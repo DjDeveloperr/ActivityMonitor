@@ -342,7 +342,7 @@ pub fn power_area_chart(
             let norm = (v / scale).clamp(0.0, 1.0);
             raw.push([x, h - pad_bot - norm * usable_h]);
         }
-        let pts = smooth_curve(&raw, pad_top, h - pad_bot, 4);
+        let pts = smooth_curve(&raw, pad_top, h - pad_bot, 3);
 
         let last = *pts.last().unwrap();
         shape = fill_area_smooth(
@@ -352,7 +352,7 @@ pub fn power_area_chart(
             color,
             if t.dark { 0.30 } else { 0.22 },
             0.01,
-            24,
+            16,
         );
         shape = shape.stroke(pts, 2.0, color);
         shape = draw_endpoint_dot(shape, last, color);

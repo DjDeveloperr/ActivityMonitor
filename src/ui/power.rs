@@ -236,6 +236,11 @@ fn power_draw_hero(s: &ActivityApp, max_temp: f32, t: Theme) -> El {
     let (bg, border) = card_surface(t);
 
     // Left hero watt readout
+    let power_kicker = if hw.rapl_restricted && hw.battery.is_none() {
+        "MEASURED POWER DRAW"
+    } else {
+        "SYSTEM POWER DRAW"
+    };
     let hero_left = col()
         .gap(5.0)
         .child(
@@ -243,7 +248,7 @@ fn power_draw_hero(s: &ActivityApp, max_temp: f32, t: Theme) -> El {
                 .center_y()
                 .gap(8.0)
                 .child(label(
-                    "SYSTEM POWER DRAW",
+                    power_kicker,
                     TextStyle::new(10.5, 600.0),
                     t.text3,
                 ))
@@ -275,17 +280,24 @@ fn power_draw_hero(s: &ActivityApp, max_temp: f32, t: Theme) -> El {
                 ),
         );
 
-    // Right compact live stats (Avg, Peak, Context stat)
+    // Right compact live stats (Avg, Peak, Context stat — all 3-line aligned)
+    let ceiling = charts::nice_power_ceiling(&s.hw_history.total_power);
     let context_stat = if let Some(bat) = &hw.battery {
         if bat.on_ac {
             if let Some(ac_w) = bat.ac_input_watts {
                 let sub = bat
                     .ac_limit_watts
-                    .map(|lim| format!("of {lim:.0} W max"))
+                    .map(|lim| format!("of {lim:.0} W adapter"))
                     .unwrap_or_else(|| "USB-C / AC".into());
                 mini_hero_stat("AC INPUT", format!("{ac_w:.1} W"), Some(sub), t.text, t)
             } else {
-                mini_hero_stat("SOC TEMP", format!("{max_temp:.1} °C"), None, temp_color(max_temp, t), t)
+                mini_hero_stat(
+                    "SOC TEMP",
+                    format!("{max_temp:.1} °C"),
+                    Some(short_thermal_label(hw.thermal_pressure, max_temp).into()),
+                    temp_color(max_temp, t),
+                    t,
+                )
             }
         } else if let Some(mins) = bat.time_to_empty_mins {
             mini_hero_stat(
@@ -312,15 +324,26 @@ fn power_draw_hero(s: &ActivityApp, max_temp: f32, t: Theme) -> El {
             } else {
                 "—".into()
             },
-            None,
+            Some(short_thermal_label(hw.thermal_pressure, max_temp).into()),
             temp_color(max_temp, t),
             t,
         )
     };
 
+    let peak_sub = if peak_w >= 0.1 {
+        Some(format!("Scale {ceiling:.0} W"))
+    } else {
+        Some("Live window".into())
+    };
+    let avg_sub = if min_w >= 0.1 {
+        Some(format!("Min {min_w:.1} W"))
+    } else {
+        Some("Live window".into())
+    };
+
     let hero_right = row()
         .center_y()
-        .gap(20.0)
+        .gap(22.0)
         .child(mini_hero_stat(
             "60S AVERAGE",
             if avg_w >= 0.1 {
@@ -328,15 +351,11 @@ fn power_draw_hero(s: &ActivityApp, max_temp: f32, t: Theme) -> El {
             } else {
                 "—".into()
             },
-            if min_w >= 0.1 {
-                Some(format!("Min {min_w:.1} W"))
-            } else {
-                None
-            },
+            avg_sub,
             t.text,
             t,
         ))
-        .child(el().w(t.hair).h(32.0).fill(t.sep_subtle))
+        .child(el().w(t.hair).h(36.0).fill(t.sep_subtle))
         .child(mini_hero_stat(
             "60S PEAK",
             if peak_w >= 0.1 {
@@ -344,11 +363,11 @@ fn power_draw_hero(s: &ActivityApp, max_temp: f32, t: Theme) -> El {
             } else {
                 "—".into()
             },
-            None,
+            peak_sub,
             power_col,
             t,
         ))
-        .child(el().w(t.hair).h(32.0).fill(t.sep_subtle))
+        .child(el().w(t.hair).h(36.0).fill(t.sep_subtle))
         .child(context_stat);
 
     let top_row = row()
@@ -375,7 +394,6 @@ fn power_draw_hero(s: &ActivityApp, max_temp: f32, t: Theme) -> El {
     let has_power_graph =
         total_w >= 0.1 || s.hw_history.total_power.iter().any(|&v| v >= 0.1);
     if has_power_graph {
-        let ceiling = charts::nice_power_ceiling(&s.hw_history.total_power);
         let half = ceiling * 0.5;
         let well_bg = if t.dark {
             Color::BLACK.alpha(0.22)
@@ -1400,13 +1418,25 @@ fn short_rail_name(name: &str) -> &str {
         .unwrap_or(name)
 }
 
+fn short_thermal_label(pressure: Option<u32>, max_temp: f32) -> &'static str {
+    match pressure {
+        Some(0) => "Nominal",
+        Some(1) => "Moderate",
+        Some(2) => "Heavy",
+        Some(_) => "Critical",
+        None if max_temp >= 85.0 => "Elevated",
+        None if max_temp >= 70.0 => "Warm",
+        None => "Nominal",
+    }
+}
+
 fn temp_color(c: f32, t: Theme) -> Color {
     if c >= 85.0 {
         t.red
     } else if c >= 70.0 {
         t.orange
-    } else if c >= 50.0 {
-        t.text
+    } else if c >= 52.0 {
+        t.blue
     } else {
         t.green
     }
