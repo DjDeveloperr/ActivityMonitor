@@ -39,6 +39,24 @@ pub enum PerfDevice {
     Net(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChartId {
+    PowerHero,
+    ThermalProfile,
+    PerfCpu,
+    PerfMemory,
+    PerfGpu,
+    PerfDisk,
+    PerfNet,
+    Dock,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChartHover {
+    pub chart: ChartId,
+    pub idx: usize,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Tab {
     #[default]
@@ -213,6 +231,7 @@ pub struct ActivityApp {
     pub selected_pid: Option<i32>,
     pub inspector_open: bool,
     pub confirm_quit: Option<(i32, String)>,
+    pub chart_hover: Option<ChartHover>,
 
     pub toast: Option<Toast>,
     pub dirty: bool,
@@ -283,6 +302,7 @@ impl ActivityApp {
             selected_pid: None,
             inspector_open: open_inspector,
             confirm_quit: None,
+            chart_hover: None,
             toast: None,
             dirty: true,
             window_visible: true,
@@ -365,6 +385,7 @@ impl ActivityApp {
     pub fn select_page(&mut self, page: Page) {
         if self.page != page {
             self.page = page;
+            self.chart_hover = None;
             self.dirty = true;
         }
     }
@@ -375,6 +396,7 @@ impl ActivityApp {
             let (col, asc) = tab.default_sort();
             self.sort_col = col;
             self.sort_asc = asc;
+            self.chart_hover = None;
             self.dirty = true;
         }
     }
@@ -382,7 +404,54 @@ impl ActivityApp {
     pub fn open_perf_device(&mut self, dev: PerfDevice) {
         self.perf_device = dev;
         self.page = Page::Performance;
+        self.chart_hover = None;
         self.dirty = true;
+    }
+
+    pub fn hover_index(&self, chart: ChartId, len: usize) -> Option<usize> {
+        if len < 2 {
+            return None;
+        }
+        match self.chart_hover {
+            Some(h) if h.chart == chart => Some(h.idx.min(len - 1)),
+            _ => None,
+        }
+    }
+
+    pub fn set_chart_hover(
+        &mut self,
+        chart: ChartId,
+        x: f32,
+        w: f32,
+        pad_right: f32,
+        len: usize,
+        tx: &mut Tx,
+    ) {
+        if len < 2 || !x.is_finite() || !w.is_finite() || w <= 1.0 {
+            tx.live_only();
+            return;
+        }
+        let usable_w = (w - pad_right).max(1.0);
+        let frac = (x / usable_w).clamp(0.0, 1.0);
+        let idx = ((frac * (len - 1) as f32).round() as usize).min(len - 1);
+        let next = Some(ChartHover { chart, idx });
+        if self.chart_hover != next {
+            self.chart_hover = next;
+            self.dirty = true;
+            tx.instant();
+        } else {
+            tx.live_only();
+        }
+    }
+
+    pub fn clear_chart_hover(&mut self, chart: ChartId, tx: &mut Tx) {
+        if matches!(self.chart_hover, Some(h) if h.chart == chart) {
+            self.chart_hover = None;
+            self.dirty = true;
+            tx.instant();
+        } else {
+            tx.live_only();
+        }
     }
 
     pub fn ensure_valid_perf_device(&mut self) {

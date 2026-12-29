@@ -4,7 +4,7 @@ use cupertino_kit::{Theme, inset_divider, label, label_trunc, pill_badge, theme}
 use rune::{Color, Cursor, El, ScrollSpec, TextStyle, col, el, row};
 
 use crate::hw::{CoreKind, DiskDevice, GpuDevice, NetDevice};
-use crate::state::{ActivityApp, PerfDevice};
+use crate::state::{ActivityApp, ChartId, PerfDevice};
 use crate::sys::{format_bytes, format_rate, format_uptime};
 use crate::ui::charts;
 
@@ -48,12 +48,17 @@ pub fn view(s: &ActivityApp, t: Theme) -> El {
         .shrink()
         .min_h(0.0)
         .fill(canvas_bg)
-        .px(26.0)
-        .py(22.0)
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .child(body)
+        .child(
+            col()
+                .w_full()
+                .px(26.0)
+                .pt(22.0)
+                .pb(26.0)
+                .child(body),
+        )
 }
 
 // ── CPU ──────────────────────────────────────────────────────────────────────
@@ -73,10 +78,12 @@ fn cpu_pane(s: &ActivityApp, t: Theme) -> El {
         !s.cpu_per_core,
         |s| {
             s.cpu_per_core = false;
+            s.chart_hover = None;
             s.dirty = true;
         },
         |s| {
             s.cpu_per_core = true;
+            s.chart_hover = None;
             s.dirty = true;
         },
         t,
@@ -87,19 +94,46 @@ fn cpu_pane(s: &ActivityApp, t: Theme) -> El {
     let visual = if s.cpu_per_core && !s.hw_history.per_core.is_empty() {
         logical_cores_grid(s, t)
     } else {
+        let sample_len = s.history.cpu_sys.len().min(s.history.cpu_user.len());
+        let hover_idx = s.hover_index(ChartId::PerfCpu, sample_len);
+        let legend = if let Some(hi) = hover_idx {
+            let sys_v = s.history.cpu_sys.get(hi).copied().unwrap_or(0.0);
+            let user_v = s.history.cpu_user.get(hi).copied().unwrap_or(0.0);
+            let total_v = (sys_v + user_v).min(100.0);
+            scrub_legend(
+                charts::format_time_ago(hi, sample_len),
+                vec![
+                    (Some(t.blue), format!("User {user_v:.1}%")),
+                    (Some(t.red), format!("System {sys_v:.1}%")),
+                    (None, format!("Total {total_v:.1}%")),
+                ],
+                t,
+            )
+        } else {
+            plain_legend(
+                format!(
+                    "User {:.1}%   System {:.1}%   Idle {:.1}%",
+                    snap.cpu_user_pct, snap.cpu_sys_pct, snap.cpu_idle_pct
+                ),
+                t,
+            )
+        };
         oscilloscope_panel(
             "CPU UTILIZATION",
-            &format!(
-                "User {:.1}%   System {:.1}%   Idle {:.1}%",
-                snap.cpu_user_pct, snap.cpu_sys_pct, snap.cpu_idle_pct
-            ),
-            charts::stacked_area_chart(
-                &s.history.cpu_sys,
-                &s.history.cpu_user,
-                t.red,
-                t.blue,
-                100.0,
-                t,
+            legend,
+            charts::scrub_wrap(
+                "perf-cpu-chart",
+                ChartId::PerfCpu,
+                sample_len,
+                charts::stacked_area_chart(
+                    &s.history.cpu_sys,
+                    &s.history.cpu_user,
+                    t.red,
+                    t.blue,
+                    100.0,
+                    hover_idx,
+                    t,
+                ),
             ),
             224.0,
             t,
@@ -316,14 +350,36 @@ fn memory_pane(s: &ActivityApp, t: Theme) -> El {
 
     let header = pane_header("Memory", &subtitle, pressure_pill, t);
 
+    let sample_len = s.history.mem_pressure.len();
+    let hover_idx = s.hover_index(ChartId::PerfMemory, sample_len);
+    let mem_legend = if let Some(hi) = hover_idx {
+        let pct = s.history.mem_pressure.get(hi).copied().unwrap_or(0.0);
+        let used_b = ((pct as f64 / 100.0) * snap.mem_total as f64).round() as u64;
+        scrub_legend(
+            charts::format_time_ago(hi, sample_len),
+            vec![(Some(col_m), format!("{} ({pct:.0}%)", format_bytes(used_b)))],
+            t,
+        )
+    } else {
+        plain_legend(
+            format!(
+                "{} Used   {} Available",
+                format_bytes(snap.mem_used),
+                format_bytes(snap.mem_available)
+            ),
+            t,
+        )
+    };
+
     let chart = oscilloscope_panel(
         "MEMORY PRESSURE",
-        &format!(
-            "{} Used   {} Available",
-            format_bytes(snap.mem_used),
-            format_bytes(snap.mem_available)
+        mem_legend,
+        charts::scrub_wrap(
+            "perf-mem-chart",
+            ChartId::PerfMemory,
+            sample_len,
+            charts::pressure_area_chart(&s.history.mem_pressure, 100.0, col_m, hover_idx, t),
         ),
-        charts::pressure_area_chart(&s.history.mem_pressure, 100.0, col_m, t),
         214.0,
         t,
     );
@@ -531,10 +587,33 @@ fn gpu_pane(s: &ActivityApp, g: &GpuDevice, t: Theme) -> El {
         format!("Active {util_str}")
     };
 
+    let sample_len = hist.len();
+    let hover_idx = s.hover_index(ChartId::PerfGpu, sample_len);
+    let gpu_legend = if let Some(hi) = hover_idx {
+        let pct = hist.get(hi).copied().unwrap_or(0.0);
+        let pct_str = if pct > 0.05 && pct < 10.0 {
+            format!("{pct:.1}%")
+        } else {
+            format!("{pct:.0}%")
+        };
+        scrub_legend(
+            charts::format_time_ago(hi, sample_len),
+            vec![(Some(t.indigo), format!("Utilization {pct_str}"))],
+            t,
+        )
+    } else {
+        plain_legend(chart_legend, t)
+    };
+
     let chart = oscilloscope_panel(
         "3D / COMPUTE UTILIZATION",
-        &chart_legend,
-        charts::pressure_area_chart(&hist, 100.0, t.indigo, t),
+        gpu_legend,
+        charts::scrub_wrap(
+            "perf-gpu-chart",
+            ChartId::PerfGpu,
+            sample_len,
+            charts::pressure_area_chart(&hist, 100.0, t.indigo, hover_idx, t),
+        ),
         214.0,
         t,
     );
@@ -679,10 +758,39 @@ fn disk_pane(s: &ActivityApp, d: &DiskDevice, t: Theme) -> El {
     };
     let header = pane_header(&d.display_name, &disk_sub, temp_pill, t);
 
+    let sample_len = r.len().min(w.len());
+    let hover_idx = s.hover_index(ChartId::PerfDisk, sample_len);
+    let disk_legend = if let Some(hi) = hover_idx {
+        let r_bps = r.get(hi).copied().unwrap_or(0.0).max(0.0) as f64 * 1_048_576.0;
+        let w_bps = w.get(hi).copied().unwrap_or(0.0).max(0.0) as f64 * 1_048_576.0;
+        scrub_legend(
+            charts::format_time_ago(hi, sample_len),
+            vec![
+                (Some(t.blue), format!("Read {}", format_rate(r_bps))),
+                (Some(t.red), format!("Write {}", format_rate(w_bps))),
+            ],
+            t,
+        )
+    } else {
+        plain_legend(
+            format!(
+                "Read {}   Write {}",
+                format_rate(d.read_rate),
+                format_rate(d.write_rate)
+            ),
+            t,
+        )
+    };
+
     let chart = oscilloscope_panel(
         "TRANSFER RATE",
-        &format!("Read {}   Write {}", format_rate(d.read_rate), format_rate(d.write_rate)),
-        charts::dual_rate_chart(&r, &w, t.blue, t.red, t),
+        disk_legend,
+        charts::scrub_wrap(
+            "perf-disk-chart",
+            ChartId::PerfDisk,
+            sample_len,
+            charts::dual_rate_chart(&r, &w, t.blue, t.red, hover_idx, t),
+        ),
         214.0,
         t,
     );
@@ -741,10 +849,39 @@ fn net_pane(s: &ActivityApp, n: &NetDevice, t: Theme) -> El {
         t,
     );
 
+    let sample_len = rx.len().min(tx.len());
+    let hover_idx = s.hover_index(ChartId::PerfNet, sample_len);
+    let net_legend = if let Some(hi) = hover_idx {
+        let rx_bps = rx.get(hi).copied().unwrap_or(0.0).max(0.0) as f64 * 1_048_576.0;
+        let tx_bps = tx.get(hi).copied().unwrap_or(0.0).max(0.0) as f64 * 1_048_576.0;
+        scrub_legend(
+            charts::format_time_ago(hi, sample_len),
+            vec![
+                (Some(t.blue), format!("Download {}", format_rate(rx_bps))),
+                (Some(t.red), format!("Upload {}", format_rate(tx_bps))),
+            ],
+            t,
+        )
+    } else {
+        plain_legend(
+            format!(
+                "Receive {}   Send {}",
+                format_rate(n.rx_rate),
+                format_rate(n.tx_rate)
+            ),
+            t,
+        )
+    };
+
     let chart = oscilloscope_panel(
         "THROUGHPUT",
-        &format!("Receive {}   Send {}", format_rate(n.rx_rate), format_rate(n.tx_rate)),
-        charts::dual_rate_chart(&rx, &tx, t.blue, t.red, t),
+        net_legend,
+        charts::scrub_wrap(
+            "perf-net-chart",
+            ChartId::PerfNet,
+            sample_len,
+            charts::dual_rate_chart(&rx, &tx, t.blue, t.red, hover_idx, t),
+        ),
         214.0,
         t,
     );
@@ -801,7 +938,37 @@ fn pane_header(title: &str, subtitle: &str, right: Option<El>, t: Theme) -> El {
     r
 }
 
-fn oscilloscope_panel(title: &str, legend: &str, chart: El, height: f32, t: Theme) -> El {
+fn plain_legend(text: String, t: Theme) -> El {
+    label(
+        text,
+        TextStyle::new(11.5, 500.0).features("tnum"),
+        t.text2,
+    )
+    .key("osc-legend-live")
+}
+
+fn scrub_legend(ago: String, items: Vec<(Option<Color>, String)>, t: Theme) -> El {
+    let mut r = row()
+        .key("osc-legend-scrub")
+        .center_y()
+        .gap(10.0)
+        .child(pill_badge(ago, t.accent, 0.16).key("osc-scrub-ago"));
+    for (dot, text) in items {
+        let mut item = row().center_y().gap(5.0);
+        if let Some(c) = dot {
+            item = item.child(el().size(6.0, 6.0).radius(3.0).fill(c));
+        }
+        item = item.child(label(
+            text,
+            TextStyle::new(11.5, 600.0).features("tnum"),
+            t.text,
+        ));
+        r = r.child(item);
+    }
+    r
+}
+
+fn oscilloscope_panel(title: &str, legend: El, chart: El, height: f32, t: Theme) -> El {
     let bg = if t.dark {
         Color::srgba(0x1717_1AFF)
     } else {
@@ -829,11 +996,7 @@ fn oscilloscope_panel(title: &str, legend: &str, chart: El, height: f32, t: Them
                 .center_y()
                 .justify_between()
                 .child(label(title, TextStyle::new(10.5, 600.0), t.text3))
-                .child(label(
-                    legend,
-                    TextStyle::new(11.5, 500.0).features("tnum"),
-                    t.text2,
-                )),
+                .child(legend),
         )
         .child(
             el().w_full()

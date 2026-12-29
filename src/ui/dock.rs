@@ -3,7 +3,7 @@
 use cupertino_kit::{Theme, docked_pane, label, label_trunc, theme};
 use rune::{Color, El, Side, TextStyle, col, el, row};
 
-use crate::state::{ActivityApp, Tab};
+use crate::state::{ActivityApp, ChartId, Tab};
 use crate::sys::{format_bytes, format_rate, format_uptime};
 use crate::ui::charts;
 
@@ -92,10 +92,37 @@ fn cpu_dock(s: &ActivityApp, t: Theme) -> (El, El, El) {
             t,
         ));
 
+    let sample_len = s.history.cpu_sys.len().min(s.history.cpu_user.len());
+    let hover_idx = s.hover_index(ChartId::Dock, sample_len);
+    let headline = if let Some(hi) = hover_idx {
+        let sys_v = s.history.cpu_sys.get(hi).copied().unwrap_or(0.0);
+        let user_v = s.history.cpu_user.get(hi).copied().unwrap_or(0.0);
+        format!(
+            "{} · {:.1}%",
+            charts::format_time_ago(hi, sample_len),
+            (sys_v + user_v).min(100.0)
+        )
+    } else {
+        format!("{:.1}%", snap.cpu_total_pct)
+    };
+
     let chart = chart_well(
         "CPU LOAD",
-        &format!("{:.1}%", snap.cpu_total_pct),
-        charts::stacked_area_chart(&s.history.cpu_sys, &s.history.cpu_user, t.red, t.blue, 100.0, t),
+        &headline,
+        charts::scrub_wrap(
+            "dock-cpu-chart",
+            ChartId::Dock,
+            sample_len,
+            charts::stacked_area_chart(
+                &s.history.cpu_sys,
+                &s.history.cpu_user,
+                t.red,
+                t.blue,
+                100.0,
+                hover_idx,
+                t,
+            ),
+        ),
         t,
     );
 
@@ -158,10 +185,24 @@ fn memory_dock(s: &ActivityApp, t: Theme) -> (El, El, El) {
         })
         .child(stat_row_plain("Swap Used", swap_line, t));
 
+    let sample_len = s.history.mem_pressure.len();
+    let hover_idx = s.hover_index(ChartId::Dock, sample_len);
+    let headline = if let Some(hi) = hover_idx {
+        let pct = s.history.mem_pressure.get(hi).copied().unwrap_or(0.0);
+        format!("{} · {:.0}%", charts::format_time_ago(hi, sample_len), pct)
+    } else {
+        format!("{:.0}%", snap.mem_pressure_pct)
+    };
+
     let chart = chart_well(
         "MEMORY PRESSURE",
-        &format!("{:.0}%", snap.mem_pressure_pct),
-        charts::pressure_area_chart(&s.history.mem_pressure, 100.0, pressure_col, t),
+        &headline,
+        charts::scrub_wrap(
+            "dock-mem-chart",
+            ChartId::Dock,
+            sample_len,
+            charts::pressure_area_chart(&s.history.mem_pressure, 100.0, pressure_col, hover_idx, t),
+        ),
         t,
     );
 
@@ -230,18 +271,51 @@ fn energy_dock(s: &ActivityApp, t: Theme) -> (El, El, El) {
         ));
 
     let chart = if let Some(w) = total_w {
+        let sample_len = s.hw_history.total_power.len();
+        let hover_idx = s.hover_index(ChartId::Dock, sample_len);
+        let headline = if let Some(hi) = hover_idx {
+            let hw_w = s.hw_history.total_power.get(hi).copied().unwrap_or(w);
+            format!("{} · {hw_w:.1} W", charts::format_time_ago(hi, sample_len))
+        } else {
+            format!("{w:.1} W")
+        };
         let ceil = charts::nice_power_ceiling(&s.hw_history.total_power);
         chart_well(
             "POWER DRAW",
-            &format!("{w:.1} W"),
-            charts::power_area_chart(&s.hw_history.total_power, ceil, None, col_energy, t),
+            &headline,
+            charts::scrub_wrap(
+                "dock-power-chart",
+                ChartId::Dock,
+                sample_len,
+                charts::power_area_chart(
+                    &s.hw_history.total_power,
+                    ceil,
+                    None,
+                    col_energy,
+                    hover_idx,
+                    t,
+                ),
+            ),
             t,
         )
     } else {
+        let sample_len = s.history.energy.len();
+        let hover_idx = s.hover_index(ChartId::Dock, sample_len);
+        let headline = if let Some(hi) = hover_idx {
+            let v = s.history.energy.get(hi).copied().unwrap_or(0.0);
+            format!("{} · {v:.0}", charts::format_time_ago(hi, sample_len))
+        } else {
+            format!("{:.0}", snap.energy_total_impact)
+        };
         chart_well(
             "ENERGY IMPACT",
-            &format!("{:.0}", snap.energy_total_impact),
-            charts::pressure_area_chart(&s.history.energy, 100.0, col_energy, t),
+            &headline,
+            charts::scrub_wrap(
+                "dock-energy-chart",
+                ChartId::Dock,
+                sample_len,
+                charts::pressure_area_chart(&s.history.energy, 100.0, col_energy, hover_idx, t),
+            ),
             t,
         )
     };
@@ -271,10 +345,36 @@ fn disk_dock(s: &ActivityApp, t: Theme) -> (El, El, El) {
         .child(stat_row_plain("Data Read", format_bytes(snap.disk_read_total), t))
         .child(stat_row_plain("Data Written", format_bytes(snap.disk_write_total), t));
 
+    let sample_len = s.history.disk_read.len().min(s.history.disk_write.len());
+    let hover_idx = s.hover_index(ChartId::Dock, sample_len);
+    let headline = if let Some(hi) = hover_idx {
+        let r_bps = s.history.disk_read.get(hi).copied().unwrap_or(0.0).max(0.0) as f64 * 1_048_576.0;
+        let w_bps = s.history.disk_write.get(hi).copied().unwrap_or(0.0).max(0.0) as f64 * 1_048_576.0;
+        format!(
+            "{} · {}",
+            charts::format_time_ago(hi, sample_len),
+            format_rate(r_bps + w_bps)
+        )
+    } else {
+        format_rate(snap.disk_read_rate + snap.disk_write_rate)
+    };
+
     let chart = chart_well(
         "DISK ACTIVITY",
-        &format_rate(snap.disk_read_rate + snap.disk_write_rate),
-        charts::dual_rate_chart(&s.history.disk_read, &s.history.disk_write, t.blue, t.red, t),
+        &headline,
+        charts::scrub_wrap(
+            "dock-disk-chart",
+            ChartId::Dock,
+            sample_len,
+            charts::dual_rate_chart(
+                &s.history.disk_read,
+                &s.history.disk_write,
+                t.blue,
+                t.red,
+                hover_idx,
+                t,
+            ),
+        ),
         t,
     );
 
@@ -300,10 +400,36 @@ fn network_dock(s: &ActivityApp, t: Theme) -> (El, El, El) {
         .child(stat_row_plain("Data Received", format_bytes(snap.net_rx_total), t))
         .child(stat_row_plain("Data Sent", format_bytes(snap.net_tx_total), t));
 
+    let sample_len = s.history.net_rx.len().min(s.history.net_tx.len());
+    let hover_idx = s.hover_index(ChartId::Dock, sample_len);
+    let headline = if let Some(hi) = hover_idx {
+        let rx_bps = s.history.net_rx.get(hi).copied().unwrap_or(0.0).max(0.0) as f64 * 1_048_576.0;
+        let tx_bps = s.history.net_tx.get(hi).copied().unwrap_or(0.0).max(0.0) as f64 * 1_048_576.0;
+        format!(
+            "{} · {}",
+            charts::format_time_ago(hi, sample_len),
+            format_rate(rx_bps + tx_bps)
+        )
+    } else {
+        format_rate(snap.net_rx_rate + snap.net_tx_rate)
+    };
+
     let chart = chart_well(
         "NETWORK",
-        &format_rate(snap.net_rx_rate + snap.net_tx_rate),
-        charts::dual_rate_chart(&s.history.net_rx, &s.history.net_tx, t.blue, t.red, t),
+        &headline,
+        charts::scrub_wrap(
+            "dock-net-chart",
+            ChartId::Dock,
+            sample_len,
+            charts::dual_rate_chart(
+                &s.history.net_rx,
+                &s.history.net_tx,
+                t.blue,
+                t.red,
+                hover_idx,
+                t,
+            ),
+        ),
         t,
     );
 

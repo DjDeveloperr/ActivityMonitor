@@ -9,7 +9,7 @@ use crate::hw::{
     BatteryDetails, FanChannel, FanMode, PowerCategory, PowerRail, ThermalCategory, ThermalSensor,
     additive_power_rails, normalized_additive_power,
 };
-use crate::state::ActivityApp;
+use crate::state::{ActivityApp, ChartId};
 use crate::sys::{ProcessInfo, ProcessKind};
 use crate::ui::charts;
 
@@ -126,19 +126,12 @@ pub fn view(s: &ActivityApp, t: Theme) -> El {
                 .child(pill_badge(thermal_state, thermal_col, 0.15)),
         );
 
-    let mut page = col()
-        .key("power-scroll")
+    let mut inner = col()
         .w_full()
-        .grow(1.0)
-        .shrink()
-        .min_h(0.0)
-        .fill(canvas_bg)
         .px(26.0)
-        .py(22.0)
+        .pt(22.0)
+        .pb(26.0)
         .gap(18.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
         .child(header)
         .child(power_draw_hero(s, max_temp, t));
 
@@ -171,20 +164,30 @@ pub fn view(s: &ActivityApp, t: Theme) -> El {
         if !top_energy.is_empty() {
             mid = mid.child(top_energy_card(&top_energy, t));
         }
-        page = page.child(mid);
+        inner = inner.child(mid);
     }
 
     // ── Cooling & Fan Control (omitted cleanly on fanless Macs) ──────────────
     if !hw.fans.is_empty() {
-        page = page.child(fans_section(&hw.fans, t));
+        inner = inner.child(fans_section(&hw.fans, t));
     }
 
     // ── Organized Grouped Thermal Sensors ────────────────────────────────────
     if !hw.thermals.is_empty() {
-        page = page.child(thermal_groups_grid(&hw.thermals, t));
+        inner = inner.child(thermal_groups_grid(&hw.thermals, t));
     }
 
-    page
+    col()
+        .key("power-scroll")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .fill(canvas_bg)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(inner)
 }
 
 // ── Featured Apple-Grade Power Draw Hero Card ────────────────────────────────
@@ -400,9 +403,39 @@ fn power_draw_hero(s: &ActivityApp, max_temp: f32, t: Theme) -> El {
             >= 2;
     let show_stacked = can_stack && s.power_breakdown_graph;
 
-    // Smooth Power Draw Oscilloscope (stacked per-component breakdown when available, or total)
+    // Smooth Edge-to-Edge Power Draw Oscilloscope (stacked per-component breakdown or total)
     let has_power_graph =
         total_w >= 0.1 || s.hw_history.total_power.iter().any(|&v| v >= 0.1);
+
+    let mut gpu_seen = 0usize;
+    let mut stacked_meta: Vec<(&PowerRail, Color, Vec<f32>)> = Vec::new();
+    if can_stack {
+        for rail in additive.iter().take(5) {
+            let col = rail_color(rail, gpu_seen, t);
+            if rail.category == PowerCategory::Gpu {
+                gpu_seen += 1;
+            }
+            if let Some(series) = s.hw_history.power_rails.get(&rail.name) {
+                stacked_meta.push((rail, col, series.iter().copied().collect()));
+            }
+        }
+    }
+
+    let sample_len = if show_stacked && !stacked_meta.is_empty() {
+        stacked_meta
+            .iter()
+            .map(|(_, _, v)| v.len())
+            .min()
+            .unwrap_or(0)
+    } else {
+        s.hw_history.total_power.len()
+    };
+    let hover_idx = if has_power_graph {
+        s.hover_index(ChartId::PowerHero, sample_len)
+    } else {
+        None
+    };
+
     if has_power_graph {
         let half = ceiling * 0.5;
         let well_bg = if t.dark {
@@ -411,20 +444,18 @@ fn power_draw_hero(s: &ActivityApp, max_temp: f32, t: Theme) -> El {
             Color::srgba(0xF8F8_FAFF)
         };
 
-        let y_axis = col()
-            .w(42.0)
-            .h_full()
-            .py(5.0)
+        let y_axis_overlay = col()
+            .pin(None, Some(6.0), Some(14.0), Some(6.0))
             .justify_between()
             .child(
-                row().w_full().justify_end().child(label(
+                row().justify_end().child(label(
                     format!("{ceiling:.0} W"),
                     TextStyle::new(9.5, 500.0).features("tnum"),
                     t.text3,
                 )),
             )
             .child(
-                row().w_full().justify_end().child(label(
+                row().justify_end().child(label(
                     if half.fract() > 0.05 {
                         format!("{half:.1} W")
                     } else {
@@ -435,7 +466,7 @@ fn power_draw_hero(s: &ActivityApp, max_temp: f32, t: Theme) -> El {
                 )),
             )
             .child(
-                row().w_full().justify_end().child(label(
+                row().justify_end().child(label(
                     "0 W",
                     TextStyle::new(9.5, 500.0).features("tnum"),
                     t.text3,
@@ -443,21 +474,15 @@ fn power_draw_hero(s: &ActivityApp, max_temp: f32, t: Theme) -> El {
             );
 
         let chart_el = if show_stacked {
-            let mut gpu_seen = 0usize;
-            let mut layers = Vec::new();
-            for rail in additive.iter().take(5) {
-                let col = rail_color(rail, gpu_seen, t);
-                if rail.category == PowerCategory::Gpu {
-                    gpu_seen += 1;
-                }
-                if let Some(series) = s.hw_history.power_rails.get(&rail.name) {
-                    layers.push((series.iter().copied().collect(), col));
-                }
-            }
+            let layers: Vec<(Vec<f32>, Color)> = stacked_meta
+                .iter()
+                .map(|(_, col, vals)| (vals.clone(), *col))
+                .collect();
             charts::stacked_power_chart(
                 layers,
                 ceiling,
                 if avg_w >= 0.1 { Some(avg_w) } else { None },
+                hover_idx,
                 t,
             )
         } else {
@@ -466,13 +491,140 @@ fn power_draw_hero(s: &ActivityApp, max_temp: f32, t: Theme) -> El {
                 ceiling,
                 if avg_w >= 0.1 { Some(avg_w) } else { None },
                 power_col,
+                hover_idx,
                 t,
             )
         };
 
+        let mut graph_band = el()
+            .w_full()
+            .h(176.0)
+            .fill(well_bg)
+            .child(charts::scrub_wrap(
+                "power-hero-chart",
+                ChartId::PowerHero,
+                sample_len,
+                chart_el,
+            ))
+            .child(y_axis_overlay);
+
+        if let Some(hi) = hover_idx {
+            let ago_str = charts::format_time_ago(hi, sample_len);
+            let stack_sum: f32 = stacked_meta
+                .iter()
+                .map(|(_, _, vals)| vals.get(hi).copied().unwrap_or(0.0).max(0.0))
+                .sum();
+            let total_at_hi = s
+                .hw_history
+                .total_power
+                .get(hi)
+                .copied()
+                .filter(|&w| w >= 0.05)
+                .unwrap_or(stack_sum);
+
+            let badge_bg = if t.dark {
+                Color::srgba(0x1A1A_1FF2)
+            } else {
+                Color::srgba(0xFFFF_FFF6)
+            };
+            let badge_border = if t.dark {
+                Color::WHITE.alpha(0.13)
+            } else {
+                Color::BLACK.alpha(0.11)
+            };
+
+            let on_left = hi * 2 >= sample_len;
+            let mut scrub_card = col()
+                .key(if on_left {
+                    "pw-scrub-card-l"
+                } else {
+                    "pw-scrub-card-r"
+                })
+                .px(10.0)
+                .py(6.0)
+                .gap(3.5)
+                .radius(9.0)
+                .continuous_corners()
+                .fill(badge_bg)
+                .border(t.hair, badge_border);
+
+            if show_stacked && !stacked_meta.is_empty() {
+                scrub_card = scrub_card.child(
+                    row()
+                        .center_y()
+                        .justify_between()
+                        .gap(14.0)
+                        .child(label(
+                            ago_str,
+                            TextStyle::new(10.5, 600.0).features("tnum"),
+                            t.text3,
+                        ))
+                        .child(label(
+                            format!("{total_at_hi:.1} W"),
+                            TextStyle::new(12.5, 700.0).features("tnum"),
+                            t.text,
+                        )),
+                );
+                let mut rows_col = col().gap(2.5);
+                for (rail, col_r, vals) in &stacked_meta {
+                    let w = vals.get(hi).copied().unwrap_or(0.0).max(0.0);
+                    rows_col = rows_col.child(
+                        row()
+                            .center_y()
+                            .justify_between()
+                            .gap(12.0)
+                            .child(
+                                row()
+                                    .center_y()
+                                    .gap(5.5)
+                                    .child(el().size(6.0, 6.0).radius(3.0).fill(*col_r))
+                                    .child(label(
+                                        short_rail_name(&rail.name),
+                                        TextStyle::new(10.5, 500.0),
+                                        t.text2,
+                                    )),
+                            )
+                            .child(label(
+                                format!("{w:.1} W"),
+                                TextStyle::new(10.5, 600.0).features("tnum"),
+                                t.text,
+                            )),
+                    );
+                }
+                scrub_card = scrub_card.child(rows_col);
+            } else {
+                scrub_card = scrub_card.child(
+                    row()
+                        .center_y()
+                        .gap(7.0)
+                        .child(el().size(6.5, 6.5).radius(3.25).fill(power_col))
+                        .child(label(
+                            format!("{total_at_hi:.1} W"),
+                            TextStyle::new(12.0, 700.0).features("tnum"),
+                            t.text,
+                        ))
+                        .child(label("·", TextStyle::new(11.0, 500.0), t.text3))
+                        .child(label(
+                            ago_str,
+                            TextStyle::new(10.5, 500.0).features("tnum"),
+                            t.text2,
+                        )),
+                );
+            }
+
+            // Place the floating scrub readout on the side opposite the crosshair and clear of Y-axis.
+            let pinned_card = if on_left {
+                scrub_card.pin(Some(16.0), Some(10.0), None, None)
+            } else {
+                scrub_card.pin(None, Some(10.0), Some(56.0), None)
+            };
+            graph_band = graph_band.child(pinned_card);
+        }
+
         let graph_footer = row()
             .w_full()
-            .px(4.0)
+            .px(20.0)
+            .py(10.0)
             .center_y()
             .justify_between()
             .child(label(
@@ -495,43 +647,39 @@ fn power_draw_hero(s: &ActivityApp, max_temp: f32, t: Theme) -> El {
                 row().child(label("Now", TextStyle::new(10.0, 500.0), t.text2))
             });
 
-        let graph_area = col()
-            .w_full()
-            .px(18.0)
-            .pb(14.0)
-            .gap(6.0)
-            .child(
-                row()
-                    .w_full()
-                    .h(168.0)
-                    .px(10.0)
-                    .py(6.0)
-                    .gap(8.0)
-                    .radius(12.0)
-                    .continuous_corners()
-                    .fill(well_bg)
-                    .border(t.hair, t.sep_subtle)
-                    .child(
-                        el().grow(1.0)
-                            .shrink()
-                            .min_w(0.0)
-                            .h_full()
-                            .child(chart_el),
-                    )
-                    .child(y_axis),
-            )
+        card = card
+            .child(inset_divider(0.0, t))
+            .child(graph_band)
+            .child(inset_divider(0.0, t))
             .child(graph_footer);
-
-        card = card.child(graph_area);
     }
 
     // Component Breakdown bar & legend (shown whenever >= 2 component rails exist, on BOTH laptops and desktops)
     if additive.len() >= 2 {
-        let norm_map: std::collections::HashMap<String, f32> =
-            normalized_additive_power(hw).into_iter().collect();
+        let (norm_map, scrub_time) = if let Some(hi) = hover_idx
+            && !stacked_meta.is_empty()
+        {
+            let mut m = std::collections::HashMap::with_capacity(stacked_meta.len());
+            for (rail, _, vals) in &stacked_meta {
+                if let Some(&v) = vals.get(hi) {
+                    m.insert(rail.name.clone(), v.max(0.0));
+                }
+            }
+            (m, Some(charts::format_time_ago(hi, sample_len)))
+        } else {
+            (
+                normalized_additive_power(hw).into_iter().collect(),
+                None,
+            )
+        };
         card = card
             .child(inset_divider(0.0, t))
-            .child(subsystem_breakdown_footer(&additive, &norm_map, t));
+            .child(subsystem_breakdown_footer(
+                &additive,
+                &norm_map,
+                scrub_time.as_deref(),
+                t,
+            ));
     }
     if let Some(bat) = &hw.battery {
         card = card
@@ -640,6 +788,7 @@ impl SegBgExt for El {
 fn subsystem_breakdown_footer(
     rails: &[&PowerRail],
     norm_watts: &std::collections::HashMap<String, f32>,
+    scrub_time: Option<&str>,
     t: Theme,
 ) -> El {
     let watts_of = |r: &PowerRail| norm_watts.get(&r.name).copied().unwrap_or(r.watts);
@@ -735,22 +884,26 @@ fn subsystem_breakdown_footer(
         .py(14.0)
         .gap(10.0)
         .fill(footer_bg)
-        .child(
+        .child({
+            let mut title_row = row().center_y().gap(8.0).child(label(
+                "SUBSYSTEM BREAKDOWN",
+                TextStyle::new(10.0, 600.0),
+                t.text3,
+            ));
+            if let Some(ago) = scrub_time {
+                title_row = title_row.child(pill_badge(ago, t.accent, 0.16).key("pw-brk-ago"));
+            }
             row()
                 .w_full()
                 .center_y()
                 .justify_between()
-                .child(label(
-                    "SUBSYSTEM BREAKDOWN",
-                    TextStyle::new(10.0, 600.0),
-                    t.text3,
-                ))
+                .child(title_row)
                 .child(label(
                     format!("{sum:.1} W combined load"),
                     TextStyle::new(11.0, 500.0).features("tnum"),
                     t.text3,
-                )),
-        )
+                ))
+        })
         .child(bar)
         .child(legend_grid)
 }
@@ -924,30 +1077,55 @@ fn thermal_profile_card(s: &ActivityApp, cpu_peak: f32, gpu_peak: f32, t: Theme)
         Color::srgba(0xF8F8_FAFF)
     };
 
-    let mut legend = row().center_y().gap(12.0);
-    if cpu_peak > 1.0 {
+    let sample_len = s.hw_history.cpu_temp.len().min(s.hw_history.gpu_temp.len());
+    let hover_idx = s.hover_index(ChartId::ThermalProfile, sample_len);
+
+    let (disp_cpu, disp_gpu) = if let Some(hi) = hover_idx {
+        (
+            s.hw_history.cpu_temp.get(hi).copied().unwrap_or(cpu_peak),
+            s.hw_history.gpu_temp.get(hi).copied().unwrap_or(gpu_peak),
+        )
+    } else {
+        (cpu_peak, gpu_peak)
+    };
+
+    let mut legend = row()
+        .key(if hover_idx.is_some() {
+            "therm-legend-scrub"
+        } else {
+            "therm-legend-live"
+        })
+        .center_y()
+        .gap(10.0);
+    if let Some(hi) = hover_idx {
+        legend = legend.child(
+            pill_badge(charts::format_time_ago(hi, sample_len), t.accent, 0.16)
+                .key("therm-scrub-ago"),
+        );
+    }
+    if disp_cpu > 1.0 {
         legend = legend.child(
             row()
                 .center_y()
                 .gap(5.0)
                 .child(el().size(6.5, 6.5).radius(3.25).fill(t.orange))
                 .child(label(
-                    format!("CPU {cpu_peak:.0}°C"),
+                    format!("CPU {disp_cpu:.0}°C"),
                     TextStyle::new(11.5, 600.0).features("tnum"),
-                    t.text2,
+                    if hover_idx.is_some() { t.text } else { t.text2 },
                 )),
         );
     }
-    if gpu_peak > 1.0 {
+    if disp_gpu > 1.0 {
         legend = legend.child(
             row()
                 .center_y()
                 .gap(5.0)
                 .child(el().size(6.5, 6.5).radius(3.25).fill(t.indigo))
                 .child(label(
-                    format!("GPU {gpu_peak:.0}°C"),
+                    format!("GPU {disp_gpu:.0}°C"),
                     TextStyle::new(11.5, 600.0).features("tnum"),
-                    t.text2,
+                    if hover_idx.is_some() { t.text } else { t.text2 },
                 )),
         );
     }
@@ -1009,12 +1187,18 @@ fn thermal_profile_card(s: &ActivityApp, cpu_peak: f32, gpu_peak: f32, t: Theme)
                         .shrink()
                         .min_w(0.0)
                         .h_full()
-                        .child(charts::dual_temp_chart(
-                            &s.hw_history.cpu_temp,
-                            &s.hw_history.gpu_temp,
-                            t.orange,
-                            t.indigo,
-                            t,
+                        .child(charts::scrub_wrap(
+                            "thermal-profile-chart",
+                            ChartId::ThermalProfile,
+                            sample_len,
+                            charts::dual_temp_chart(
+                                &s.hw_history.cpu_temp,
+                                &s.hw_history.gpu_temp,
+                                t.orange,
+                                t.indigo,
+                                hover_idx,
+                                t,
+                            ),
                         )),
                 )
                 .child(y_axis),

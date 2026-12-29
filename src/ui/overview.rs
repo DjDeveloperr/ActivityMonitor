@@ -208,6 +208,16 @@ pub fn view(s: &ActivityApp, t: Theme) -> El {
     // ── Active Applications Section (Clean Borderless macOS Table) ───────────
     let fg_section = active_apps_section(s, t);
 
+    let inner = col()
+        .w_full()
+        .px(26.0)
+        .pt(22.0)
+        .pb(26.0)
+        .gap(22.0)
+        .child(header)
+        .child(hero_panel)
+        .child(fg_section);
+
     col()
         .key("overview-scroll")
         .w_full()
@@ -215,15 +225,10 @@ pub fn view(s: &ActivityApp, t: Theme) -> El {
         .shrink()
         .min_h(0.0)
         .fill(canvas_bg)
-        .px(26.0)
-        .py(22.0)
-        .gap(22.0)
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .child(header)
-        .child(hero_panel)
-        .child(fg_section)
+        .child(inner)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -332,7 +337,6 @@ fn unified_telemetry_strip(s: &ActivityApp, t: Theme) -> El {
     row()
         .w_full()
         .h(56.0)
-        .px(6.0)
         .fill(strip_bg)
         .center_y()
         .child(
@@ -443,7 +447,7 @@ fn strip_cell(
         .shrink()
         .min_w(0.0)
         .h_full()
-        .px(12.0)
+        .px(13.0)
         .justify_center()
         .gap(2.0)
         .hover(t.hover)
@@ -453,7 +457,7 @@ fn strip_cell(
                 .w_full()
                 .center_y()
                 .justify_between()
-                .gap(6.0)
+                .gap(4.0)
                 .child(
                     row()
                         .grow(1.0)
