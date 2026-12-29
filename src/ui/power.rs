@@ -964,41 +964,46 @@ fn subsystem_breakdown_footer(
 
     let mut out = col()
         .w_full()
-        .px(20.0)
-        .py(14.0)
-        .gap(10.0)
         .fill(footer_bg)
-        .child({
-            let mut title_row = row().center_y().gap(8.0).child(label(
-                "SUBSYSTEM BREAKDOWN",
-                TextStyle::new(10.0, 600.0),
-                t.text3,
-            ));
-            if let Some(ago) = scrub_time {
-                title_row = title_row.child(pill_badge(ago, t.accent, 0.16).key("pw-brk-ago"));
-            } else if selected.is_none() {
-                title_row = title_row.child(label(
-                    "Click a rail to highlight",
-                    TextStyle::new(10.0, 400.0),
-                    t.text3,
-                ));
-            }
-            row()
+        .child(
+            col()
                 .w_full()
-                .center_y()
-                .justify_between()
-                .child(title_row)
-                .child(label(
-                    format!("{sum:.1} W combined load"),
-                    TextStyle::new(11.0, 500.0).features("tnum"),
-                    t.text3,
-                ))
-        })
-        .child(bar)
-        .child(legend_grid);
+                .px(20.0)
+                .py(14.0)
+                .gap(10.0)
+                .child({
+                    let mut title_row = row().center_y().gap(8.0).child(label(
+                        "SUBSYSTEM BREAKDOWN",
+                        TextStyle::new(10.0, 600.0),
+                        t.text3,
+                    ));
+                    if let Some(ago) = scrub_time {
+                        title_row =
+                            title_row.child(pill_badge(ago, t.accent, 0.16).key("pw-brk-ago"));
+                    } else if selected.is_none() {
+                        title_row = title_row.child(label(
+                            "Click a rail to highlight",
+                            TextStyle::new(10.0, 400.0),
+                            t.text3,
+                        ));
+                    }
+                    row()
+                        .w_full()
+                        .center_y()
+                        .justify_between()
+                        .child(title_row)
+                        .child(label(
+                            format!("{sum:.1} W combined load"),
+                            TextStyle::new(11.0, 500.0).features("tnum"),
+                            t.text3,
+                        ))
+                })
+                .child(bar)
+                .child(legend_grid),
+        );
 
     if let Some(drawer) = detail_panel {
-        out = out.child(drawer);
+        out = out.child(inset_divider(0.0, t)).child(drawer);
     }
     out
 }
@@ -1057,12 +1062,7 @@ fn rail_contributor_drawer(
     hw: &HardwareSnapshot,
     t: Theme,
 ) -> El {
-    let drawer_bg = if t.dark {
-        Color::WHITE.alpha(0.035)
-    } else {
-        Color::BLACK.alpha(0.025)
-    };
-    let drawer_border = color.alpha(if t.dark { 0.28 } else { 0.22 });
+    let drawer_bg = color.alpha(if t.dark { 0.06 } else { 0.045 });
 
     let mut chips: Vec<(&str, String)> = Vec::new();
     let note: String;
@@ -1168,13 +1168,10 @@ fn rail_contributor_drawer(
     col()
         .key(format!("pw-rail-detail-{}", rail.name))
         .w_full()
-        .px(12.0)
-        .py(10.0)
+        .px(20.0)
+        .py(12.0)
         .gap(8.0)
-        .radius(10.0)
-        .continuous_corners()
         .fill(drawer_bg)
-        .border(t.hair, drawer_border)
         .child(
             row()
                 .w_full()
@@ -1436,22 +1433,20 @@ fn thermal_profile_card(s: &ActivityApp, cpu_peak: f32, gpu_peak: f32, t: Theme)
         );
     }
 
-    let y_axis = col()
-        .w(30.0)
-        .h_full()
-        .py(4.0)
+    let y_axis_overlay = col()
+        .pin(None, Some(8.0), Some(12.0), Some(8.0))
         .justify_between()
-        .child(row().w_full().justify_end().child(label(
+        .child(row().justify_end().child(label(
             "100°",
             TextStyle::new(9.5, 500.0).features("tnum"),
             t.text3,
         )))
-        .child(row().w_full().justify_end().child(label(
+        .child(row().justify_end().child(label(
             "60°",
             TextStyle::new(9.5, 500.0).features("tnum"),
             t.text3,
         )))
-        .child(row().w_full().justify_end().child(label(
+        .child(row().justify_end().child(label(
             "20°",
             TextStyle::new(9.5, 500.0).features("tnum"),
             t.text3,
@@ -1462,52 +1457,42 @@ fn thermal_profile_card(s: &ActivityApp, cpu_peak: f32, gpu_peak: f32, t: Theme)
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .px(16.0)
-        .py(16.0)
-        .gap(12.0)
         .radius(14.0)
         .continuous_corners()
         .fill(bg)
         .border(t.hair, border)
+        .clip_rounded(14.0)
         .child(
             row()
                 .w_full()
+                .px(16.0)
+                .pt(14.0)
+                .pb(11.0)
                 .center_y()
                 .justify_between()
                 .child(label("THERMAL PROFILE", TextStyle::new(10.5, 600.0), t.text3))
                 .child(legend),
         )
+        .child(inset_divider(0.0, t))
         .child(
-            row()
-                .w_full()
-                .h(184.0)
-                .px(8.0)
-                .py(6.0)
-                .gap(6.0)
-                .radius(10.0)
-                .continuous_corners()
+            el().w_full()
+                .grow(1.0)
+                .min_h(196.0)
                 .fill(well_bg)
-                .border(t.hair, t.sep_subtle)
-                .child(
-                    el().grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .h_full()
-                        .child(charts::scrub_wrap(
-                            "thermal-profile-chart",
-                            ChartId::ThermalProfile,
-                            sample_len,
-                            charts::dual_temp_chart(
-                                &s.hw_history.cpu_temp,
-                                &s.hw_history.gpu_temp,
-                                t.orange,
-                                t.indigo,
-                                hover_idx,
-                                t,
-                            ),
-                        )),
-                )
-                .child(y_axis),
+                .child(charts::scrub_wrap(
+                    "thermal-profile-chart",
+                    ChartId::ThermalProfile,
+                    sample_len,
+                    charts::dual_temp_chart(
+                        &s.hw_history.cpu_temp,
+                        &s.hw_history.gpu_temp,
+                        t.orange,
+                        t.indigo,
+                        hover_idx,
+                        t,
+                    ),
+                ))
+                .child(y_axis_overlay),
         )
 }
 
