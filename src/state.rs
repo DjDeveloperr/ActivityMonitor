@@ -197,6 +197,7 @@ pub struct ActivityApp {
     pub tab: Tab,
     pub perf_device: PerfDevice,
     pub cpu_per_core: bool,
+    pub power_breakdown_graph: bool,
 
     pub sort_col: SortCol,
     pub sort_asc: bool,
@@ -270,6 +271,7 @@ impl ActivityApp {
             tab: initial_tab,
             perf_device: initial_device,
             cpu_per_core,
+            power_breakdown_graph: true,
             sort_col,
             sort_asc,
             search: TextEdit::default(),

@@ -90,11 +90,12 @@ pub struct NetDevice {
     pub tx_packets: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PowerCategory {
     Cpu,
     Gpu,
     Memory,
+    Display,
     System,
 }
 
@@ -216,6 +217,7 @@ pub struct HardwareHistory {
     pub net_rx: HashMap<String, VecDeque<f32>>,
     pub net_tx: HashMap<String, VecDeque<f32>>,
     pub total_power: VecDeque<f32>,
+    pub power_rails: HashMap<String, VecDeque<f32>>,
     pub cpu_temp: VecDeque<f32>,
     pub gpu_temp: VecDeque<f32>,
 }
@@ -230,6 +232,7 @@ impl HardwareHistory {
             net_rx: HashMap::new(),
             net_tx: HashMap::new(),
             total_power: VecDeque::from(vec![0.0; HISTORY_LEN]),
+            power_rails: HashMap::new(),
             cpu_temp: VecDeque::from(vec![0.0; HISTORY_LEN]),
             gpu_temp: VecDeque::from(vec![0.0; HISTORY_LEN]),
         }
@@ -269,6 +272,11 @@ impl HardwareHistory {
             );
         }
         self.total_power = VecDeque::from(vec![hw.total_power_watts; HISTORY_LEN]);
+        self.power_rails.clear();
+        for (name, watts) in normalized_additive_power(hw) {
+            self.power_rails
+                .insert(name, VecDeque::from(vec![watts; HISTORY_LEN]));
+        }
         let cpu_t = hw
             .thermals
             .iter()
@@ -330,6 +338,19 @@ impl HardwareHistory {
         }
 
         push_cap(&mut self.total_power, hw.total_power_watts);
+        let cur_rails: HashMap<String, f32> = normalized_additive_power(hw).into_iter().collect();
+        for (name, &watts) in &cur_rails {
+            let buf = self
+                .power_rails
+                .entry(name.clone())
+                .or_insert_with(|| VecDeque::from(vec![0.0; HISTORY_LEN]));
+            push_cap(buf, watts);
+        }
+        for (name, buf) in &mut self.power_rails {
+            if !cur_rails.contains_key(name) {
+                push_cap(buf, 0.0);
+            }
+        }
 
         let cpu_t = hw
             .thermals
@@ -1125,20 +1146,16 @@ impl HardwareCollector {
                 }
                 let indices = hwmon_channel_indices(&dir, "power");
                 let is_macsmc = chip.contains("macsmc");
+                let mut smc_pdtp_watts: Option<f32> = None;
+                let mut smc_has_split_display = false;
+                let mut smc_sub_sum = 0.0f32;
+                let mut smc_total_sys: Option<f32> = None;
+
                 for idx in indices {
                     let lbl_raw = fs::read_to_string(dir.join(format!("power{idx}_label")))
                         .ok()
                         .map(|s| s.trim().to_owned())
                         .filter(|s| !s.is_empty());
-                    // On Apple SMC hwmon, skip raw low-level 4-char SMC debug rails ("SMC PP*")
-                    // and keep clean named rails like "Total System Power" / "AC Input Power".
-                    if is_macsmc
-                        && lbl_raw
-                            .as_deref()
-                            .is_none_or(|l| l.starts_with("SMC "))
-                    {
-                        continue;
-                    }
                     let p_avg = dir.join(format!("power{idx}_average"));
                     let p_in = dir.join(format!("power{idx}_input"));
                     let raw = fs::read_to_string(&p_avg)
@@ -1149,6 +1166,71 @@ impl HardwareCollector {
                         continue;
                     };
                     let watts = (uw.abs() / 1_000_000.0) as f32;
+
+                    // On Apple SMC hwmon, keep clean named rails plus verified subsystem rails
+                    // ("SMC PPMC" = Apple SoC, "SMC PBwo" = Display Backlight, "SMC PDCP" = Display Panel,
+                    // "SMC PDTP" = Display Total fallback) and ignore low-level debug SMC keys.
+                    if is_macsmc {
+                        match lbl_raw.as_deref() {
+                            Some("Total System Power") if (0.05..=800.0).contains(&watts) => {
+                                smc_total_sys = Some(watts);
+                                rails.push(PowerRail {
+                                    name: "Total System Power".into(),
+                                    source: chip.clone(),
+                                    watts,
+                                    limit_watts: None,
+                                    category: PowerCategory::System,
+                                });
+                            }
+                            Some("AC Input Power") if (0.05..=800.0).contains(&watts) => {
+                                rails.push(PowerRail {
+                                    name: "AC Input Power".into(),
+                                    source: chip.clone(),
+                                    watts,
+                                    limit_watts: None,
+                                    category: PowerCategory::System,
+                                });
+                            }
+                            Some("SMC PPMC") if (0.01..=250.0).contains(&watts) => {
+                                smc_sub_sum += watts;
+                                rails.push(PowerRail {
+                                    name: "Apple SoC".into(),
+                                    source: chip.clone(),
+                                    watts,
+                                    limit_watts: None,
+                                    category: PowerCategory::Cpu,
+                                });
+                            }
+                            Some("SMC PBwo") if (0.01..=100.0).contains(&watts) => {
+                                smc_has_split_display = true;
+                                smc_sub_sum += watts;
+                                rails.push(PowerRail {
+                                    name: "Display Backlight".into(),
+                                    source: chip.clone(),
+                                    watts,
+                                    limit_watts: None,
+                                    category: PowerCategory::Display,
+                                });
+                            }
+                            Some("SMC PDCP") if (0.01..=100.0).contains(&watts) => {
+                                smc_has_split_display = true;
+                                smc_sub_sum += watts;
+                                rails.push(PowerRail {
+                                    name: "Display Panel".into(),
+                                    source: chip.clone(),
+                                    watts,
+                                    limit_watts: None,
+                                    category: PowerCategory::Display,
+                                });
+                            }
+                            Some("SMC PDTP") if (0.01..=100.0).contains(&watts) => {
+                                smc_pdtp_watts = Some(watts);
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
+
                     if !(0.05..=800.0).contains(&watts) {
                         continue;
                     }
@@ -1177,6 +1259,35 @@ impl HardwareCollector {
                         category: cat,
                     });
                 }
+
+                if is_macsmc {
+                    if !smc_has_split_display
+                        && let Some(disp_w) = smc_pdtp_watts
+                    {
+                        smc_sub_sum += disp_w;
+                        rails.push(PowerRail {
+                            name: "Display".into(),
+                            source: chip.clone(),
+                            watts: disp_w,
+                            limit_watts: None,
+                            category: PowerCategory::Display,
+                        });
+                    }
+                    if let Some(sys_w) = smc_total_sys
+                        && smc_sub_sum > 0.0
+                    {
+                        let other_w = (sys_w - smc_sub_sum).max(0.0);
+                        if other_w >= 0.05 {
+                            rails.push(PowerRail {
+                                name: "System & I/O".into(),
+                                source: chip.clone(),
+                                watts: other_w,
+                                limit_watts: None,
+                                category: PowerCategory::System,
+                            });
+                        }
+                    }
+                }
             }
         }
 
@@ -1200,10 +1311,58 @@ impl HardwareCollector {
             });
         }
 
-        // Sort largest draw first for visual clarity.
-        rails.sort_by(|a, b| b.watts.total_cmp(&a.watts));
+        // Keep stable semantic stacking order (CPU/SoC -> GPU -> Memory -> Display -> System)
+        // so stacked power bands never jump vertically when subsystem loads cross each other.
+        rails.sort_by(|a, b| {
+            a.category
+                .cmp(&b.category)
+                .then_with(|| a.name.cmp(&b.name))
+        });
         (rails, rapl_restricted)
     }
+}
+
+/// Additive component power rails in stable bottom-to-top stacking order (excluding whole-system
+/// aggregates like `Total System Power`, `AC Input Power`, and `Battery *`).
+pub fn additive_power_rails(rails: &[PowerRail]) -> Vec<&PowerRail> {
+    let has_pkg = rails.iter().any(|r| r.name == "CPU Package");
+    let mut out: Vec<&PowerRail> = rails
+        .iter()
+        .filter(|r| !(has_pkg && r.name == "CPU Cores"))
+        .filter(|r| {
+            r.name != "Total System Power"
+                && r.name != "AC Input Power"
+                && !r.name.starts_with("System Total")
+                && !r.name.starts_with("Battery ")
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        a.category
+            .cmp(&b.category)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    out
+}
+
+/// Returns additive component power readings normalized into `hw.total_power_watts` whenever an
+/// authoritative whole-system rail (`Total System Power`) is present and instantaneous sub-rails
+/// momentarily overshoot the smoothed system total.
+pub fn normalized_additive_power(hw: &HardwareSnapshot) -> Vec<(String, f32)> {
+    let additive = additive_power_rails(&hw.power_rails);
+    if additive.is_empty() {
+        return Vec::new();
+    }
+    let sum: f32 = additive.iter().map(|r| r.watts).sum();
+    let has_sys_total = hw.power_rails.iter().any(|r| r.name == "Total System Power");
+    let scale = if has_sys_total && hw.total_power_watts > 0.1 && sum > hw.total_power_watts {
+        hw.total_power_watts / sum
+    } else {
+        1.0
+    };
+    additive
+        .into_iter()
+        .map(|r| (r.name.clone(), (r.watts * scale).max(0.0)))
+        .collect()
 }
 
 fn compute_total_power(rails: &[PowerRail], battery: Option<&BatteryDetails>) -> f32 {
@@ -3036,13 +3195,37 @@ pub fn mock_hardware_snapshot() -> (HardwareSnapshot, HardwareHistory) {
             .collect(),
     );
 
-    history.total_power = (0..HISTORY_LEN)
-        .map(|i| {
-            let t = i as f32 / HISTORY_LEN as f32;
-            (112.0 + (t * 8.0).sin() * 16.0 + if (36..49).contains(&i) { 28.0 } else { 0.0 })
-                .clamp(45.0, 260.0)
-        })
-        .collect();
+    let mut gpu_hist = VecDeque::with_capacity(HISTORY_LEN);
+    let mut cpu_hist = VecDeque::with_capacity(HISTORY_LEN);
+    let mut mem_hist = VecDeque::with_capacity(HISTORY_LEN);
+    let mut igpu_hist = VecDeque::with_capacity(HISTORY_LEN);
+    let mut total_hist = VecDeque::with_capacity(HISTORY_LEN);
+    for i in 0..HISTORY_LEN {
+        let t = i as f32 / HISTORY_LEN as f32;
+        let burst = if (36..49).contains(&i) { 1.0 } else { 0.0 };
+        let gpu_w = (58.0 + (t * 8.0).sin() * 11.0 + burst * 18.0).clamp(24.0, 140.0);
+        let cpu_w = (40.0 + (t * 6.0 + 0.8).sin() * 7.0 + burst * 11.0).clamp(16.0, 95.0);
+        let mem_w = (8.0 + (t * 4.0).cos() * 0.9 + burst * 1.2).clamp(5.0, 14.0);
+        let igpu_w = (4.0 + (t * 5.0).sin().abs() * 0.6).clamp(2.5, 8.0);
+        gpu_hist.push_back(gpu_w);
+        cpu_hist.push_back(cpu_w);
+        mem_hist.push_back(mem_w);
+        igpu_hist.push_back(igpu_w);
+        total_hist.push_back(gpu_w + cpu_w + mem_w + igpu_w);
+    }
+    history.total_power = total_hist;
+    history
+        .power_rails
+        .insert("CPU Package".into(), cpu_hist);
+    history
+        .power_rails
+        .insert("NVIDIA GeForce RTX 5070".into(), gpu_hist);
+    history
+        .power_rails
+        .insert("System Memory (DRAM)".into(), mem_hist);
+    history
+        .power_rails
+        .insert("AMD Radeon Integrated Graphics".into(), igpu_hist);
     history.cpu_temp = (0..HISTORY_LEN)
         .map(|i| {
             let t = i as f32 / HISTORY_LEN as f32;
@@ -3284,5 +3467,63 @@ mod tests {
             "WD Black SN850X"
         );
         assert_eq!(short_disk_label("", "nvme0n1"), "nvme0n1");
+    }
+
+    #[test]
+    fn apple_power_breakdown_orders_stably_and_normalizes_overshoot() {
+        let mut snap = HardwareSnapshot::default();
+        snap.total_power_watts = 6.0;
+        snap.power_rails = vec![
+            PowerRail {
+                name: "Total System Power".into(),
+                source: "macsmc_hwmon".into(),
+                watts: 6.0,
+                limit_watts: None,
+                category: PowerCategory::System,
+            },
+            PowerRail {
+                name: "System & I/O".into(),
+                source: "macsmc_hwmon".into(),
+                watts: 1.2,
+                limit_watts: None,
+                category: PowerCategory::System,
+            },
+            PowerRail {
+                name: "Display Panel".into(),
+                source: "macsmc_hwmon".into(),
+                watts: 0.6,
+                limit_watts: None,
+                category: PowerCategory::Display,
+            },
+            PowerRail {
+                name: "Display Backlight".into(),
+                source: "macsmc_hwmon".into(),
+                watts: 2.2,
+                limit_watts: None,
+                category: PowerCategory::Display,
+            },
+            PowerRail {
+                name: "Apple SoC".into(),
+                source: "macsmc_hwmon".into(),
+                watts: 2.0,
+                limit_watts: None,
+                category: PowerCategory::Cpu,
+            },
+        ];
+
+        let ordered: Vec<&str> = additive_power_rails(&snap.power_rails)
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect();
+        assert_eq!(
+            ordered,
+            vec!["Apple SoC", "Display Backlight", "Display Panel", "System & I/O"]
+        );
+
+        // When instantaneous rails overshoot smoothed Total System Power, normalize cleanly.
+        snap.power_rails[4].watts = 5.0; // sum becomes 9.0 vs total 6.0
+        let norm = normalized_additive_power(&snap);
+        let norm_sum: f32 = norm.iter().map(|(_, w)| *w).sum();
+        assert!((norm_sum - 6.0).abs() < 0.01);
     }
 }

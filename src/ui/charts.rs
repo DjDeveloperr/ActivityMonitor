@@ -362,6 +362,108 @@ pub fn power_area_chart(
     .h_full()
 }
 
+/// Multi-layer Apple-style stacked component Power Draw oscilloscope.
+/// Each layer is ordered bottom-to-top so users can see exactly which hardware subsystem
+/// (e.g. Apple SoC, Display Backlight, Display Panel, System & I/O — or CPU, GPU, DRAM)
+/// contributes to every spike and idle valley across the 60s window.
+pub fn stacked_power_chart(
+    layers: Vec<(Vec<f32>, Color)>,
+    ceiling: f32,
+    avg_watts: Option<f32>,
+    t: Theme,
+) -> El {
+    let grid_col = grid_color(t);
+    let avg_col = if t.dark {
+        Color::WHITE.alpha(0.28)
+    } else {
+        Color::BLACK.alpha(0.24)
+    };
+
+    canvas_with(move |[w, h], _dpr| {
+        let mut shape = Shape::new().view_box(w, h);
+        shape = draw_grid(shape, w, h, grid_col);
+
+        if layers.is_empty() || w <= 4.0 || h <= 4.0 {
+            return shape;
+        }
+        let n = layers.iter().map(|(v, _)| v.len()).min().unwrap_or(0);
+        if n < 2 {
+            return shape;
+        }
+        let scale = ceiling.max(1.0);
+        let pad_top = 8.0;
+        let pad_bot = 3.0;
+        let pad_right = 6.0;
+        let usable_w = (w - pad_right).max(1.0);
+        let usable_h = (h - pad_top - pad_bot).max(1.0);
+        let baseline_y = h - pad_bot;
+
+        // Build cumulative curves bottom-to-top and clamp each smoothed curve so upper bands
+        // never dip below the band underneath them.
+        let mut cum_vals = vec![0.0f32; n];
+        let mut cum_curves: Vec<(Vec<[f32; 2]>, Color)> = Vec::with_capacity(layers.len());
+
+        for (vals, color) in &layers {
+            let mut raw = Vec::with_capacity(n);
+            for i in 0..n {
+                cum_vals[i] += vals[i].max(0.0);
+                let x = (i as f32 / (n - 1) as f32) * usable_w;
+                let norm = (cum_vals[i] / scale).clamp(0.0, 1.0);
+                raw.push([x, baseline_y - norm * usable_h]);
+            }
+            let mut pts = smooth_curve(&raw, pad_top, baseline_y, 3);
+            if let Some((prev, _)) = cum_curves.last() {
+                for (p, lower) in pts.iter_mut().zip(prev.iter()) {
+                    if p[1] > lower[1] {
+                        p[1] = lower[1];
+                    }
+                }
+            }
+            cum_curves.push((pts, *color));
+        }
+
+        let base_pts: Vec<[f32; 2]> = cum_curves[0]
+            .0
+            .iter()
+            .map(|p| [p[0], baseline_y])
+            .collect();
+
+        let top_alpha = if t.dark { 0.42 } else { 0.30 };
+        let bot_alpha = if t.dark { 0.16 } else { 0.10 };
+
+        for (idx, (upper, color)) in cum_curves.iter().enumerate() {
+            let lower = if idx == 0 {
+                &base_pts
+            } else {
+                &cum_curves[idx - 1].0
+            };
+            shape = fill_band_smooth(shape, upper, lower, *color, top_alpha, bot_alpha, 8);
+            let is_top = idx + 1 == cum_curves.len();
+            shape = shape.stroke(
+                upper.clone(),
+                if is_top { 1.85 } else { 1.25 },
+                if is_top { *color } else { color.alpha(0.88) },
+            );
+        }
+
+        if let Some(avg) = avg_watts
+            && avg > 0.1
+        {
+            let y_avg = (baseline_y - (avg / scale).clamp(0.0, 1.0) * usable_h).round();
+            shape = draw_dashed_hline(shape, 0.0, usable_w, y_avg, 4.0, 4.0, avg_col);
+        }
+
+        if let Some((top_pts, top_col)) = cum_curves.last()
+            && let Some(&last) = top_pts.last()
+        {
+            shape = draw_endpoint_dot(shape, last, *top_col);
+        }
+        shape
+    })
+    .w_full()
+    .h_full()
+}
+
 /// Auto-scaled single-series smooth area chart (e.g., total system power draw in Watts).
 #[allow(dead_code)]
 pub fn auto_area_chart(series: &VecDeque<f32>, min_peak: f32, color: Color, t: Theme) -> El {

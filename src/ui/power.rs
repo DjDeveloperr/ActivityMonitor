@@ -7,6 +7,7 @@ use rune::{Color, Cursor, El, ScrollSpec, TextStyle, col, el, row};
 
 use crate::hw::{
     BatteryDetails, FanChannel, FanMode, PowerCategory, PowerRail, ThermalCategory, ThermalSensor,
+    additive_power_rails, normalized_additive_power,
 };
 use crate::state::ActivityApp;
 use crate::sys::{ProcessInfo, ProcessKind};
@@ -390,7 +391,16 @@ fn power_draw_hero(s: &ActivityApp, max_temp: f32, t: Theme) -> El {
         .clip_rounded(16.0)
         .child(top_row);
 
-    // Smooth Power Draw Oscilloscope with Apple Y-axis ticks & dashed rolling average line
+    let additive = additive_power_rails(&hw.power_rails);
+    let can_stack = additive.len() >= 2
+        && additive
+            .iter()
+            .filter(|r| s.hw_history.power_rails.contains_key(&r.name))
+            .count()
+            >= 2;
+    let show_stacked = can_stack && s.power_breakdown_graph;
+
+    // Smooth Power Draw Oscilloscope (stacked per-component breakdown when available, or total)
     let has_power_graph =
         total_w >= 0.1 || s.hw_history.total_power.iter().any(|&v| v >= 0.1);
     if has_power_graph {
@@ -432,6 +442,59 @@ fn power_draw_hero(s: &ActivityApp, max_temp: f32, t: Theme) -> El {
                 )),
             );
 
+        let chart_el = if show_stacked {
+            let mut gpu_seen = 0usize;
+            let mut layers = Vec::new();
+            for rail in additive.iter().take(5) {
+                let col = rail_color(rail, gpu_seen, t);
+                if rail.category == PowerCategory::Gpu {
+                    gpu_seen += 1;
+                }
+                if let Some(series) = s.hw_history.power_rails.get(&rail.name) {
+                    layers.push((series.iter().copied().collect(), col));
+                }
+            }
+            charts::stacked_power_chart(
+                layers,
+                ceiling,
+                if avg_w >= 0.1 { Some(avg_w) } else { None },
+                t,
+            )
+        } else {
+            charts::power_area_chart(
+                &s.hw_history.total_power,
+                ceiling,
+                if avg_w >= 0.1 { Some(avg_w) } else { None },
+                power_col,
+                t,
+            )
+        };
+
+        let graph_footer = row()
+            .w_full()
+            .px(4.0)
+            .center_y()
+            .justify_between()
+            .child(label(
+                "60s ago",
+                TextStyle::new(10.0, 400.0).features("tnum"),
+                t.text3,
+            ))
+            .child(label(
+                format!("— —  Avg {avg_w:.1} W"),
+                TextStyle::new(10.0, 500.0).features("tnum"),
+                t.text3,
+            ))
+            .child(if can_stack {
+                row()
+                    .center_y()
+                    .gap(10.0)
+                    .child(power_graph_mode_toggle(s.power_breakdown_graph, t))
+                    .child(label("Now", TextStyle::new(10.0, 500.0), t.text2))
+            } else {
+                row().child(label("Now", TextStyle::new(10.0, 500.0), t.text2))
+            });
+
         let graph_area = col()
             .w_full()
             .px(18.0)
@@ -453,49 +516,24 @@ fn power_draw_hero(s: &ActivityApp, max_temp: f32, t: Theme) -> El {
                             .shrink()
                             .min_w(0.0)
                             .h_full()
-                            .child(charts::power_area_chart(
-                                &s.hw_history.total_power,
-                                ceiling,
-                                if avg_w >= 0.1 { Some(avg_w) } else { None },
-                                power_col,
-                                t,
-                            )),
+                            .child(chart_el),
                     )
                     .child(y_axis),
             )
-            .child(
-                row()
-                    .w_full()
-                    .px(4.0)
-                    .center_y()
-                    .justify_between()
-                    .child(label(
-                        "60s ago",
-                        TextStyle::new(10.0, 400.0).features("tnum"),
-                        t.text3,
-                    ))
-                    .child(label(
-                        format!("— —  Avg {avg_w:.1} W"),
-                        TextStyle::new(10.0, 500.0).features("tnum"),
-                        t.text3,
-                    ))
-                    .child(label(
-                        "Now",
-                        TextStyle::new(10.0, 500.0),
-                        t.text2,
-                    )),
-            );
+            .child(graph_footer);
 
         card = card.child(graph_area);
     }
 
-    // Bottom Power Breakdown (multi-domain desktop) OR Battery & Power Delivery strip (laptop)
-    let additive = additive_power_rails(&hw.power_rails);
+    // Component Breakdown bar & legend (shown whenever >= 2 component rails exist, on BOTH laptops and desktops)
     if additive.len() >= 2 {
+        let norm_map: std::collections::HashMap<String, f32> =
+            normalized_additive_power(hw).into_iter().collect();
         card = card
             .child(inset_divider(0.0, t))
-            .child(subsystem_breakdown_footer(&additive, t));
-    } else if let Some(bat) = &hw.battery {
+            .child(subsystem_breakdown_footer(&additive, &norm_map, t));
+    }
+    if let Some(bat) = &hw.battery {
         card = card
             .child(inset_divider(0.0, t))
             .child(battery_delivery_footer(bat, total_w, t));
@@ -539,8 +577,73 @@ fn mini_hero_stat(
     c
 }
 
-fn subsystem_breakdown_footer(rails: &[&PowerRail], t: Theme) -> El {
-    let sum: f32 = rails.iter().map(|r| r.watts).sum::<f32>().max(0.1);
+fn power_graph_mode_toggle(breakdown: bool, t: Theme) -> El {
+    let seg = |key: &str, text: &str, active: bool| {
+        el().key(key)
+            .px(7.0)
+            .py(2.0)
+            .radius(5.0)
+            .continuous_corners()
+            .fill(if active {
+                if t.dark {
+                    Color::WHITE.alpha(0.14)
+                } else {
+                    Color::WHITE
+                }
+            } else {
+                Color::TRANSPARENT
+            })
+            .cursor(Cursor::Pointer)
+            .motion(theme::SNAP)
+            .child(label(
+                text,
+                TextStyle::new(10.0, if active { 600.0 } else { 500.0 }),
+                if active { t.text } else { t.text3 },
+            ))
+    };
+
+    row()
+        .p_seg_bg(t)
+        .child(
+            seg("pw-mode-stack", "Breakdown", breakdown).on_press(|s: &mut ActivityApp| {
+                s.power_breakdown_graph = true;
+                s.dirty = true;
+            }),
+        )
+        .child(
+            seg("pw-mode-total", "Total", !breakdown).on_press(|s: &mut ActivityApp| {
+                s.power_breakdown_graph = false;
+                s.dirty = true;
+            }),
+        )
+}
+
+trait SegBgExt {
+    fn p_seg_bg(self, t: Theme) -> Self;
+}
+
+impl SegBgExt for El {
+    fn p_seg_bg(self, t: Theme) -> Self {
+        self.px(2.0)
+            .py(2.0)
+            .gap(1.0)
+            .radius(6.5)
+            .continuous_corners()
+            .fill(if t.dark {
+                Color::WHITE.alpha(0.06)
+            } else {
+                Color::BLACK.alpha(0.06)
+            })
+    }
+}
+
+fn subsystem_breakdown_footer(
+    rails: &[&PowerRail],
+    norm_watts: &std::collections::HashMap<String, f32>,
+    t: Theme,
+) -> El {
+    let watts_of = |r: &PowerRail| norm_watts.get(&r.name).copied().unwrap_or(r.watts);
+    let sum: f32 = rails.iter().map(|r| watts_of(r)).sum::<f32>().max(0.1);
     let mut bar = row()
         .w_full()
         .h(9.0)
@@ -549,14 +652,15 @@ fn subsystem_breakdown_footer(rails: &[&PowerRail], t: Theme) -> El {
         .continuous_corners()
         .clip_rounded(4.5);
 
-    let mut legend = row().w_full().gap(18.0).center_y();
+    let mut legend = row().w_full().gap(16.0).center_y();
     let mut gpu_seen = 0usize;
-    for rail in rails.iter().take(4) {
+    for rail in rails.iter().take(5) {
         let color = rail_color(rail, gpu_seen, t);
         if rail.category == PowerCategory::Gpu {
             gpu_seen += 1;
         }
-        let share = rail.watts / sum;
+        let w = watts_of(rail);
+        let share = w / sum;
         bar = bar.child(el().grow(share.max(0.025)).h_full().fill(color));
         legend = legend.child(
             row()
@@ -569,7 +673,7 @@ fn subsystem_breakdown_footer(rails: &[&PowerRail], t: Theme) -> El {
                     t.text2,
                 ))
                 .child(label(
-                    format!("{:.1} W ({:.0}%)", rail.watts, share * 100.0),
+                    format!("{w:.1} W ({:.0}%)", share * 100.0),
                     TextStyle::new(11.5, 600.0).features("tnum"),
                     t.text,
                 )),
@@ -1356,30 +1460,6 @@ fn card_surface(t: Theme) -> (Color, Color) {
     }
 }
 
-fn additive_power_rails(rails: &[PowerRail]) -> Vec<&PowerRail> {
-    let has_pkg = rails.iter().any(|r| r.name == "CPU Package");
-    rails
-        .iter()
-        .filter(|r| !(has_pkg && r.name == "CPU Cores"))
-        .filter(|r| {
-            r.name != "Total System Power"
-                && r.name != "AC Input Power"
-                && !r.name.starts_with("System Total")
-                && !r.name.starts_with("Battery ")
-        })
-        .collect()
-}
-
-fn format_duration_mins(mins: u32) -> String {
-    let h = mins / 60;
-    let m = mins % 60;
-    if h > 0 {
-        format!("{h}h {m:02}m")
-    } else {
-        format!("{m}m")
-    }
-}
-
 fn friendly_chip_name(chip: &str) -> &str {
     match chip {
         "macsmc_hwmon" => "SMC",
@@ -1390,6 +1470,16 @@ fn friendly_chip_name(chip: &str) -> &str {
         "coretemp" => "Intel CPU",
         "amdgpu" => "AMD GPU",
         other => other,
+    }
+}
+
+fn format_duration_mins(mins: u32) -> String {
+    let h = mins / 60;
+    let m = mins % 60;
+    if h > 0 {
+        format!("{h}h {m:02}m")
+    } else {
+        format!("{m}m")
     }
 }
 
@@ -1408,7 +1498,14 @@ fn rail_color(r: &PowerRail, gpu_seen: usize, t: Theme) -> Color {
             _ => t.teal,
         },
         PowerCategory::Memory => t.teal,
-        PowerCategory::System => t.orange,
+        PowerCategory::Display => {
+            if r.name.contains("Backlight") {
+                t.orange
+            } else {
+                t.teal
+            }
+        }
+        PowerCategory::System => t.green,
     }
 }
 
