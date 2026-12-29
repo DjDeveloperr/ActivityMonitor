@@ -237,6 +237,7 @@ pub struct ActivityApp {
     pub toast: Option<Toast>,
     pub dirty: bool,
     pub window_visible: bool,
+    pub window_focused: bool,
 
     // Hyprland libglass multi-region bridges (top toolbar + bottom telemetry dock)
     pub glass_top: LibGlassBridge,
@@ -308,6 +309,7 @@ impl ActivityApp {
             toast: None,
             dirty: true,
             window_visible: true,
+            window_focused: true,
             glass_top: LibGlassBridge::open(1),
             glass_bottom: LibGlassBridge::open(2),
             collector: Arc::new(Mutex::new(TelemetryCollector::new())),

@@ -25,16 +25,17 @@ static APP_PULSE_ICON: Icon = Icon {
     ),
 };
 
-pub fn view(s: &ActivityApp, t: Theme) -> El {
+pub fn view(s: &ActivityApp, controls: El, t: Theme) -> El {
     let snap = &s.snapshot;
     let hw = &s.hw;
 
-    // ── App Identity Header (drag-friendly 46pt top zone) ────────────────────
+    // ── App Identity Header (compact drag-friendly row under traffic lights) ─
     let header = row()
         .w_full()
-        .h(48.0)
+        .h(36.0)
         .px(14.0)
         .center_y()
+        .window_drag()
         .gap(9.0)
         .child(
             el().size(24.0, 24.0)
@@ -282,6 +283,7 @@ pub fn view(s: &ActivityApp, t: Theme) -> El {
         .key("am-sidebar")
         .w(SIDEBAR_W)
         .h_full()
+        .child(controls)
         .child(header)
         .child(nav)
         .child(footer);

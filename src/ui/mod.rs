@@ -10,7 +10,7 @@ pub mod sidebar;
 pub mod table;
 pub mod toolbar;
 
-use cupertino_kit::{CupertinoCxExt, Theme, toast_capsule};
+use cupertino_kit::{CupertinoCxExt, Theme, full_size_window, toast_capsule, window_controls_bar};
 use rune::{Color, Cx, El, col, el, row};
 
 use crate::state::{ActivityApp, Page};
@@ -59,7 +59,11 @@ pub fn view(s: &ActivityApp, cx: &mut Cx<ActivityApp>) -> El {
         .key("activity-shell")
         .w_full()
         .h_full()
-        .child(sidebar::view(s, t))
+        .child(sidebar::view(
+            s,
+            window_controls_bar(cx, s.window_focused, t),
+            t,
+        ))
         .child(
             col()
                 .grow(1.0)
@@ -92,5 +96,5 @@ pub fn view(s: &ActivityApp, cx: &mut Cx<ActivityApp>) -> El {
         root = root.child(toast_capsule(&toast.message, toast.kind, t));
     }
 
-    root
+    full_size_window(cx, root, t)
 }
