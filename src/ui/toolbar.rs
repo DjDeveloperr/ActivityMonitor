@@ -1,6 +1,6 @@
 //! Single serene 48pt macOS Activity Monitor top bar for the Processes view.
 
-use cupertino_kit::{Theme, ic, icon_btn, icons, label, search_field, theme};
+use cupertino_kit::{Theme, ic, icon_btn, icons, label, label_trunc, search_field, theme};
 use rune::{Color, Cursor, El, TextStyle, el, row};
 
 use crate::state::{ActivityApp, Tab};
@@ -97,8 +97,10 @@ pub fn processes_bar(s: &ActivityApp, t: Theme) -> El {
 fn scope_pill(s: &ActivityApp, t: Theme) -> El {
     row()
         .key("tb-scope")
+        .shrink()
+        .min_w(0.0)
         .h(26.0)
-        .px(8.0)
+        .px(7.0)
         .gap(4.0)
         .center_y()
         .radius(6.5)
@@ -110,7 +112,11 @@ fn scope_pill(s: &ActivityApp, t: Theme) -> El {
         .focusable(true)
         .motion(theme::SNAP)
         .on_press(|s: &mut ActivityApp| s.toggle_scope())
-        .child(label(s.prefs.scope.label(), theme::SMALL, t.text2))
+        .child(
+            label_trunc(s.prefs.scope.label(), theme::SMALL, t.text2)
+                .shrink()
+                .min_w(0.0),
+        )
         .child(ic(&icons::CHEVRON_DOWN, 11.0, t.text3))
 }
 
@@ -142,7 +148,7 @@ fn tab_segmented_control(active_tab: Tab, t: Theme) -> El {
         let mut btn = row()
             .key(format!("tab-{}", tab.label()))
             .h_full()
-            .px(12.0)
+            .px(10.0)
             .center()
             .radius(5.5)
             .continuous_corners()

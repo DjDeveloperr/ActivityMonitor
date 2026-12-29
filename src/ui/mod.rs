@@ -79,7 +79,7 @@ pub fn view(s: &ActivityApp, cx: &mut Cx<ActivityApp>) -> El {
     if s.inspector_open
         && let Some(p) = s.selected_process()
     {
-        root = root.child(sheets::inspector_sheet(p, t));
+        root = root.child(sheets::inspector_sheet(p, win_h, t));
     }
 
     if let Some((pid, name)) = &s.confirm_quit {

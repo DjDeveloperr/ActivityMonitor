@@ -131,7 +131,7 @@ fn memory_dock(s: &ActivityApp, t: Theme) -> (El, El, El) {
     let compressed_bytes = mc.compressed_pool_bytes.max(snap.mem_zswap);
     let swap_line = if mc.pagerd_active && snap.swap_total == 0 && mc.dynamic_swap_total_bytes == 0
     {
-        "Dynamic (Idle)".into()
+        "Dynamic".into()
     } else {
         format_bytes(snap.swap_used)
     };
@@ -386,7 +386,7 @@ fn stat_row_dot(name: &str, value: String, dot: Color, t: Theme) -> El {
         )
         .child(label(
             value,
-            TextStyle::new(12.5, 600.0).features("tnum"),
+            TextStyle::new(12.0, 600.0).features("tnum"),
             t.text,
         ))
 }
@@ -404,7 +404,7 @@ fn stat_row_plain(name: &str, value: String, t: Theme) -> El {
         )
         .child(label(
             value,
-            TextStyle::new(12.5, 500.0).features("tnum"),
+            TextStyle::new(12.0, 500.0).features("tnum"),
             t.text,
         ))
 }

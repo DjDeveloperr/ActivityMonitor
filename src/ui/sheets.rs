@@ -4,12 +4,12 @@ use cupertino_kit::{
     Theme, ToastKind, destructive_btn, divider_subtle, ic, icon_btn, icons, inset_divider, label,
     label_trunc, label_wrap, modal_sheet, pill_badge, secondary_btn, theme,
 };
-use rune::{Color, Cursor, El, TextStyle, Tx, col, el, row};
+use rune::{Color, Cursor, El, ScrollSpec, TextStyle, Tx, col, el, row};
 
 use crate::state::ActivityApp;
 use crate::sys::{ProcessInfo, format_bytes, format_cpu_time, format_rate};
 
-pub fn inspector_sheet(p: &ProcessInfo, t: Theme) -> El {
+pub fn inspector_sheet(p: &ProcessInfo, win_h: f32, t: Theme) -> El {
     let pid = p.pid;
     let name_q = p.name.clone();
     let name_fq = p.name.clone();
@@ -23,8 +23,12 @@ pub fn inspector_sheet(p: &ProcessInfo, t: Theme) -> El {
         .w_full()
         .center_y()
         .justify_between()
+        .gap(12.0)
         .child(
             row()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
                 .center_y()
                 .gap(10.0)
                 .child(
@@ -37,6 +41,9 @@ pub fn inspector_sheet(p: &ProcessInfo, t: Theme) -> El {
                 )
                 .child(
                     col()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
                         .gap(1.0)
                         .child(label_trunc(&p.name, theme::TITLE2, t.text))
                         .child(label(
@@ -179,11 +186,15 @@ pub fn inspector_sheet(p: &ProcessInfo, t: Theme) -> El {
                 ),
         );
 
-    let mut content = col()
+    let body_max_h = (win_h - 196.0).clamp(180.0, 520.0);
+    let mut body = col()
+        .key("insp-body-scroll")
         .w_full()
-        .gap(14.0)
-        .child(header)
-        .child(divider_subtle(t));
+        .max_h(body_max_h)
+        .gap(12.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
 
     if !p.extra_info.is_empty() {
         let extra_rows: Vec<El> = p
@@ -191,13 +202,21 @@ pub fn inspector_sheet(p: &ProcessInfo, t: Theme) -> El {
             .iter()
             .map(|(k, v)| kv(k, v.clone(), t))
             .collect();
-        content = content.child(grouped_card("insp-extra", extra_rows, t));
+        body = body.child(grouped_card("insp-extra", extra_rows, t));
     }
 
-    content = content
+    body = body
         .child(metrics_card)
         .child(mem_io_card)
-        .child(cmd_card)
+        .child(cmd_card);
+
+    let content = col()
+        .w_full()
+        .gap(12.0)
+        .child(header)
+        .child(divider_subtle(t))
+        .child(body)
+        .child(divider_subtle(t))
         .child(actions);
 
     modal_sheet("inspector-modal", 490.0, content, t)
@@ -312,6 +331,7 @@ fn kv(field: &str, value: String, t: Theme) -> El {
         .child(
             label_trunc(value, TextStyle::new(12.5, 500.0).features("tnum"), t.text)
                 .grow(1.0)
-                .shrink(),
+                .shrink()
+                .min_w(0.0),
         )
 }
