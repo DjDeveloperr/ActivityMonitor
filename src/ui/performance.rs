@@ -3,7 +3,7 @@
 use cupertino_kit::{Theme, inset_divider, label, label_trunc, pill_badge, theme};
 use rune::{Color, Cursor, El, ScrollSpec, TextStyle, col, el, row};
 
-use crate::hw::{DiskDevice, GpuDevice, NetDevice};
+use crate::hw::{CoreKind, DiskDevice, GpuDevice, NetDevice};
 use crate::state::{ActivityApp, PerfDevice};
 use crate::sys::{format_bytes, format_rate, format_uptime};
 use crate::ui::charts;
@@ -62,9 +62,14 @@ fn cpu_pane(s: &ActivityApp, t: Theme) -> El {
     let snap = &s.snapshot;
     let cpu = &s.hw.cpu;
 
+    let cores_tab_label = if cpu.logical_cores == cpu.physical_cores {
+        "Cores"
+    } else {
+        "Logical Cores"
+    };
     let toggle = mode_toggle(
         "Overall",
-        "Logical Cores",
+        cores_tab_label,
         !s.cpu_per_core,
         |s| {
             s.cpu_per_core = false;
@@ -109,15 +114,32 @@ fn cpu_pane(s: &ActivityApp, t: Theme) -> El {
         "—".into()
     };
 
+    let (cores_kicker, cores_value) = if cpu.perf_cores > 0 && cpu.eff_cores > 0 {
+        if cpu.logical_cores == cpu.physical_cores {
+            ("CORES", format!("{} P / {} E", cpu.perf_cores, cpu.eff_cores))
+        } else {
+            (
+                "CORES / THREADS",
+                format!(
+                    "{} P / {} E · {}T",
+                    cpu.perf_cores, cpu.eff_cores, cpu.logical_cores
+                ),
+            )
+        }
+    } else if cpu.logical_cores == cpu.physical_cores {
+        ("CORES", format!("{} Cores", cpu.physical_cores))
+    } else {
+        (
+            "CORES / THREADS",
+            format!("{}C / {}T", cpu.physical_cores, cpu.logical_cores),
+        )
+    };
+
     let kpis = kpi_strip(
         vec![
             ("UTILIZATION", format!("{:.1}%", snap.cpu_total_pct), Some(t.blue)),
             ("CLOCK SPEED", speed_str, None),
-            (
-                "CORES / THREADS",
-                format!("{}C / {}T", cpu.physical_cores, cpu.logical_cores),
-                None,
-            ),
+            (cores_kicker, cores_value, None),
             ("UPTIME", format_uptime(snap.uptime_secs), None),
         ],
         t,
@@ -134,6 +156,15 @@ fn cpu_pane(s: &ActivityApp, t: Theme) -> El {
             ),
         ),
     ];
+    if cpu.perf_cores > 0 && cpu.eff_cores > 0 {
+        spec_rows.push((
+            "Core Architecture",
+            format!(
+                "{} Total ({} Performance · {} Efficiency)",
+                cpu.physical_cores, cpu.perf_cores, cpu.eff_cores
+            ),
+        ));
+    }
     if cpu.max_ghz > 0.1 {
         spec_rows.push(("Max Boost Clock", format!("{:.2} GHz", cpu.max_ghz)));
     }
@@ -210,7 +241,11 @@ fn logical_cores_grid(s: &ActivityApp, t: Theme) -> El {
                                 .center_y()
                                 .justify_between()
                                 .child(label(
-                                    format!("#{idx}"),
+                                    match s.hw.cpu.core_kinds.get(idx).copied() {
+                                        Some(CoreKind::Performance) => format!("#{idx} · P"),
+                                        Some(CoreKind::Efficiency) => format!("#{idx} · E"),
+                                        _ => format!("#{idx}"),
+                                    },
                                     TextStyle::new(10.0, 500.0).features("tnum"),
                                     t.text3,
                                 ))
@@ -626,12 +661,23 @@ fn disk_pane(s: &ActivityApp, d: &DiskDevice, t: Theme) -> El {
         )
     });
 
-    let header = pane_header(
-        &d.model,
-        &format!("{}  ·  /dev/{}  ·  {}", d.transport, d.name, format_bytes(d.capacity_bytes)),
-        temp_pill,
-        t,
-    );
+    let disk_sub = if d.display_name != d.model {
+        format!(
+            "{}  ·  {}  ·  /dev/{}  ·  {}",
+            d.model,
+            d.transport,
+            d.name,
+            format_bytes(d.capacity_bytes)
+        )
+    } else {
+        format!(
+            "{}  ·  /dev/{}  ·  {}",
+            d.transport,
+            d.name,
+            format_bytes(d.capacity_bytes)
+        )
+    };
+    let header = pane_header(&d.display_name, &disk_sub, temp_pill, t);
 
     let chart = oscilloscope_panel(
         "TRANSFER RATE",

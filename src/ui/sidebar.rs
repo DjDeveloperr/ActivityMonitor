@@ -179,7 +179,7 @@ pub fn view(s: &ActivityApp, t: Theme) -> El {
                 &format!("nav-dev-disk-{idx}"),
                 &icons::DISK,
                 t.teal,
-                &d.name,
+                &d.display_name,
                 badge,
                 active,
                 t,

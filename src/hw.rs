@@ -12,11 +12,21 @@ use crate::sys::HISTORY_LEN;
 
 // ── Data Types ───────────────────────────────────────────────────────────────
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoreKind {
+    Performance,
+    Efficiency,
+    Standard,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct CpuHardware {
     pub model: String,
     pub physical_cores: usize,
     pub logical_cores: usize,
+    pub perf_cores: usize,
+    pub eff_cores: usize,
+    pub core_kinds: Vec<CoreKind>,
     pub l3_cache_kb: u64,
     pub cur_ghz: f32,
     pub max_ghz: f32,
@@ -50,6 +60,7 @@ pub struct GpuDevice {
 #[derive(Clone, Debug)]
 pub struct DiskDevice {
     pub name: String,
+    pub display_name: String,
     pub model: String,
     pub transport: String,
     pub capacity_bytes: u64,
@@ -380,6 +391,9 @@ pub struct HardwareCollector {
     has_nvidia_smi: bool,
     cpu_model: String,
     physical_cores: usize,
+    perf_cores: usize,
+    eff_cores: usize,
+    core_kinds: Vec<CoreKind>,
     l3_cache_kb: u64,
     max_ghz: f32,
     cached_ipv4: HashMap<String, String>,
@@ -388,7 +402,8 @@ pub struct HardwareCollector {
 
 impl HardwareCollector {
     pub fn new() -> Self {
-        let (cpu_model, physical_cores, l3_cache_kb) = read_static_cpu_info();
+        let (cpu_model, physical_cores, perf_cores, eff_cores, core_kinds, l3_cache_kb) =
+            read_static_cpu_info();
         let max_ghz = read_max_cpu_ghz();
         let has_nvidia_smi = Command::new("nvidia-smi")
             .arg("--version")
@@ -408,6 +423,9 @@ impl HardwareCollector {
             has_nvidia_smi,
             cpu_model,
             physical_cores,
+            perf_cores,
+            eff_cores,
+            core_kinds,
             l3_cache_kb,
             max_ghz,
             cached_ipv4: HashMap::new(),
@@ -544,6 +562,9 @@ impl HardwareCollector {
             model: self.cpu_model.clone(),
             physical_cores: self.physical_cores.max(1).min(logical),
             logical_cores: logical,
+            perf_cores: self.perf_cores,
+            eff_cores: self.eff_cores,
+            core_kinds: self.core_kinds.clone(),
             l3_cache_kb: self.l3_cache_kb,
             cur_ghz: read_avg_cpu_ghz(),
             max_ghz: self.max_ghz,
@@ -861,8 +882,10 @@ impl HardwareCollector {
                 };
             self.prev_disks.insert(name.clone(), cur);
 
+            let display_name = short_disk_label(&model, &name);
             disks.push(DiskDevice {
                 name,
+                display_name,
                 model,
                 transport,
                 capacity_bytes,
@@ -875,6 +898,17 @@ impl HardwareCollector {
                 read_total: cur.read_bytes,
                 write_total: cur.write_bytes,
             });
+        }
+
+        // Disambiguate if two physical drives share the same friendly label.
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for d in &disks {
+            *counts.entry(d.display_name.clone()).or_insert(0) += 1;
+        }
+        for d in &mut disks {
+            if counts.get(&d.display_name).copied().unwrap_or(0) > 1 {
+                d.display_name = format!("{} ({})", d.display_name, d.name);
+            }
         }
 
         disks
@@ -1202,7 +1236,200 @@ fn compute_total_power(rails: &[PowerRail], battery: Option<&BatteryDetails>) ->
 
 // ── Sysfs & Vendor Helpers ───────────────────────────────────────────────────
 
-fn read_static_cpu_info() -> (String, usize, u64) {
+#[derive(Clone, Copy, Debug)]
+struct SysfsCpuEntry {
+    pkg: i32,
+    cluster: i32,
+    core_id: i32,
+    capacity: Option<u32>,
+    max_freq_khz: Option<u64>,
+}
+
+fn classify_core_topology(entries: &[SysfsCpuEntry]) -> (usize, usize, usize, Vec<CoreKind>) {
+    if entries.is_empty() {
+        return (0, 0, 0, Vec::new());
+    }
+
+    let mut unique_all = std::collections::HashSet::new();
+    for (idx, e) in entries.iter().enumerate() {
+        let key = if e.core_id >= 0 {
+            (e.pkg, e.cluster, e.core_id)
+        } else {
+            (e.pkg, e.cluster, idx as i32)
+        };
+        unique_all.insert(key);
+    }
+
+    // Detect heterogeneous Performance / Efficiency tiers via EAS cpu_capacity first,
+    // then fall back to distinct cpuinfo_max_freq tiers (>= 15% spread).
+    let mut kinds = vec![CoreKind::Standard; entries.len()];
+    let caps: Vec<u32> = entries.iter().filter_map(|e| e.capacity).collect();
+    if caps.len() == entries.len() {
+        let min_c = caps.iter().copied().min().unwrap_or(0);
+        let max_c = caps.iter().copied().max().unwrap_or(0);
+        if max_c > min_c && (max_c - min_c) * 100 >= max_c * 15 {
+            let mid = (min_c + max_c) / 2;
+            for (i, e) in entries.iter().enumerate() {
+                kinds[i] = if e.capacity.unwrap_or(0) >= mid {
+                    CoreKind::Performance
+                } else {
+                    CoreKind::Efficiency
+                };
+            }
+        }
+    } else {
+        let freqs: Vec<u64> = entries
+            .iter()
+            .filter_map(|e| e.max_freq_khz.filter(|&f| f > 0))
+            .collect();
+        if freqs.len() == entries.len() {
+            let min_f = freqs.iter().copied().min().unwrap_or(0);
+            let max_f = freqs.iter().copied().max().unwrap_or(0);
+            if max_f > min_f && (max_f - min_f) * 100 >= max_f * 15 {
+                let mid = (min_f + max_f) / 2;
+                for (i, e) in entries.iter().enumerate() {
+                    kinds[i] = if e.max_freq_khz.unwrap_or(0) >= mid {
+                        CoreKind::Performance
+                    } else {
+                        CoreKind::Efficiency
+                    };
+                }
+            }
+        }
+    }
+
+    let mut perf_keys = std::collections::HashSet::new();
+    let mut eff_keys = std::collections::HashSet::new();
+    for (idx, (e, &k)) in entries.iter().zip(kinds.iter()).enumerate() {
+        let key = if e.core_id >= 0 {
+            (e.pkg, e.cluster, e.core_id)
+        } else {
+            (e.pkg, e.cluster, idx as i32)
+        };
+        match k {
+            CoreKind::Performance => {
+                perf_keys.insert(key);
+            }
+            CoreKind::Efficiency => {
+                eff_keys.insert(key);
+            }
+            CoreKind::Standard => {}
+        }
+    }
+
+    let (perf_cores, eff_cores) = if !perf_keys.is_empty() && !eff_keys.is_empty() {
+        (perf_keys.len(), eff_keys.len())
+    } else {
+        kinds.fill(CoreKind::Standard);
+        (0, 0)
+    };
+
+    (unique_all.len(), perf_cores, eff_cores, kinds)
+}
+
+fn read_sysfs_cpu_topology() -> (usize, usize, usize, Vec<CoreKind>) {
+    let Ok(dir) = fs::read_dir("/sys/devices/system/cpu") else {
+        return (0, 0, 0, Vec::new());
+    };
+    let mut numbered: Vec<(usize, PathBuf)> = dir
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name();
+            let s = name.to_str()?;
+            let rest = s.strip_prefix("cpu")?;
+            if rest.is_empty() || !rest.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            let idx = rest.parse::<usize>().ok()?;
+            Some((idx, e.path()))
+        })
+        .collect();
+    numbered.sort_by_key(|(idx, _)| *idx);
+
+    let mut entries = Vec::with_capacity(numbered.len());
+    for (_, path) in numbered {
+        // Skip explicitly offline CPUs so core indices stay aligned with `/proc/stat`.
+        if let Ok(on) = fs::read_to_string(path.join("online"))
+            && on.trim() == "0"
+        {
+            continue;
+        }
+        let topo = path.join("topology");
+        let pkg = fs::read_to_string(topo.join("physical_package_id"))
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .unwrap_or(0);
+        let cluster = fs::read_to_string(topo.join("cluster_id"))
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .unwrap_or(-1);
+        let core_id = fs::read_to_string(topo.join("core_id"))
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .unwrap_or(-1);
+        let capacity = fs::read_to_string(path.join("cpu_capacity"))
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok());
+        let max_freq_khz = fs::read_to_string(path.join("cpufreq/cpuinfo_max_freq"))
+            .or_else(|_| fs::read_to_string(path.join("cpufreq/scaling_max_freq")))
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        entries.push(SysfsCpuEntry {
+            pkg,
+            cluster,
+            core_id,
+            capacity,
+            max_freq_khz,
+        });
+    }
+
+    classify_core_topology(&entries)
+}
+
+pub fn short_disk_label(model: &str, name: &str) -> String {
+    let clean = model.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.is_empty() || clean == name {
+        return name.to_owned();
+    }
+    let low = clean.to_lowercase();
+    if low.starts_with("apple ssd") || low.starts_with("apple fabric") {
+        return "Apple SSD".into();
+    }
+
+    let mut s = clean.replace("WD_BLACK", "WD Black");
+    // Collapse redundant brand + "SSD" prefix when a specific model follows (e.g. "Samsung SSD 990 PRO").
+    for brand in ["Samsung", "SAMSUNG", "Crucial", "Kingston", "SanDisk", "Intel", "SK hynix"] {
+        let prefix = format!("{brand} SSD ");
+        if let Some(rest) = s.strip_prefix(&prefix)
+            && !rest.is_empty()
+        {
+            let pretty_brand = if brand == "SAMSUNG" { "Samsung" } else { brand };
+            s = format!("{pretty_brand} {rest}");
+            break;
+        }
+    }
+
+    // Drop trailing bare capacity token like "4TB", "2000GB", "512GB" when preceded by a model name.
+    let parts: Vec<&str> = s.split_whitespace().collect();
+    if parts.len() >= 3
+        && let Some(&last) = parts.last()
+        && is_capacity_token(last)
+    {
+        s = parts[..parts.len() - 1].join(" ");
+    }
+
+    s
+}
+
+fn is_capacity_token(tok: &str) -> bool {
+    let up = tok.to_ascii_uppercase();
+    let Some(num) = up.strip_suffix("TB").or_else(|| up.strip_suffix("GB")) else {
+        return false;
+    };
+    !num.is_empty() && num.chars().all(|c| c.is_ascii_digit() || c == '.')
+}
+
+fn read_static_cpu_info() -> (String, usize, usize, usize, Vec<CoreKind>, u64) {
     let mut model = String::new();
     let mut pairs = std::collections::HashSet::new();
     let mut cur_phys = 0u32;
@@ -1255,35 +1482,16 @@ fn read_static_cpu_info() -> (String, usize, u64) {
         }
     }
 
-    // On ARM64/Apple Silicon, `/proc/cpuinfo` lacks `core id`; inspect sysfs topology instead.
-    if pairs.is_empty()
-        && let Ok(entries) = fs::read_dir("/sys/devices/system/cpu")
-    {
-        let mut online_cpus = 0usize;
-        for e in entries.flatten() {
-            let name = e.file_name();
-            let Some(s) = name.to_str() else { continue };
-            if !s.starts_with("cpu") || !s[3..].chars().all(|c| c.is_ascii_digit()) {
-                continue;
-            }
-            online_cpus += 1;
-            let topo = e.path().join("topology");
-            let pkg = fs::read_to_string(topo.join("physical_package_id"))
-                .ok()
-                .and_then(|v| v.trim().parse::<u32>().ok())
-                .unwrap_or(0);
-            if let Ok(cid_str) = fs::read_to_string(topo.join("core_id"))
-                && let Ok(cid) = cid_str.trim().parse::<u32>()
-            {
-                pairs.insert((pkg, cid));
-            }
-        }
-        if pairs.is_empty() && online_cpus > 0 {
-            return (model, online_cpus, cache_kb);
-        }
-    }
+    // Always inspect sysfs topology: fixes per-cluster core_id overlap on Apple Silicon/ARM64
+    // and detects Performance / Efficiency core tiers on both Apple Silicon and hybrid x86.
+    let (sysfs_phys, perf_cores, eff_cores, core_kinds) = read_sysfs_cpu_topology();
+    let physical_cores = if sysfs_phys > 0 {
+        sysfs_phys
+    } else {
+        pairs.len()
+    };
 
-    (model, pairs.len(), cache_kb)
+    (model, physical_cores, perf_cores, eff_cores, core_kinds, cache_kb)
 }
 
 fn read_avg_cpu_ghz() -> f32 {
@@ -2495,6 +2703,9 @@ pub fn mock_hardware_snapshot() -> (HardwareSnapshot, HardwareHistory) {
         model: "AMD Ryzen 9 9900X 12-Core Processor".into(),
         physical_cores: 12,
         logical_cores: 24,
+        perf_cores: 0,
+        eff_cores: 0,
+        core_kinds: vec![CoreKind::Standard; 24],
         l3_cache_kb: 65536,
         cur_ghz: 4.82,
         max_ghz: 5.65,
@@ -2548,6 +2759,7 @@ pub fn mock_hardware_snapshot() -> (HardwareSnapshot, HardwareHistory) {
 
     let disks = vec![DiskDevice {
         name: "nvme0n1".into(),
+        display_name: "Samsung 990 PRO".into(),
         model: "Samsung SSD 990 PRO 4TB".into(),
         transport: "NVMe SSD".into(),
         capacity_bytes: 4_000_787_030_016,
@@ -3016,5 +3228,61 @@ mod tests {
         assert_eq!(info.total_shrinks, 1);
         assert_eq!(info.psi_some_avg10, Some(1.25));
         assert_eq!(info.psi_full_avg10, Some(0.15));
+    }
+
+    #[test]
+    fn apple_silicon_topology_counts_clusters_and_pe_cores() {
+        // Matches Apple MacBook Neo (A18 Pro): cluster 1 has 2 P-cores (core_id 0..1),
+        // cluster 0 has 4 E-cores (core_id 0..3). Overlapping core_ids must not collapse!
+        let a18_pro = vec![
+            SysfsCpuEntry { pkg: 0, cluster: 1, core_id: 0, capacity: Some(1024), max_freq_khz: Some(4_044_000) },
+            SysfsCpuEntry { pkg: 0, cluster: 0, core_id: 0, capacity: Some(426),  max_freq_khz: Some(2_424_000) },
+            SysfsCpuEntry { pkg: 0, cluster: 0, core_id: 1, capacity: Some(426),  max_freq_khz: Some(2_424_000) },
+            SysfsCpuEntry { pkg: 0, cluster: 0, core_id: 2, capacity: Some(426),  max_freq_khz: Some(2_424_000) },
+            SysfsCpuEntry { pkg: 0, cluster: 0, core_id: 3, capacity: Some(426),  max_freq_khz: Some(2_424_000) },
+            SysfsCpuEntry { pkg: 0, cluster: 1, core_id: 1, capacity: Some(1024), max_freq_khz: Some(4_044_000) },
+        ];
+        let (phys, perf, eff, kinds) = classify_core_topology(&a18_pro);
+        assert_eq!(phys, 6);
+        assert_eq!(perf, 2);
+        assert_eq!(eff, 4);
+        assert_eq!(
+            kinds,
+            vec![
+                CoreKind::Performance,
+                CoreKind::Efficiency,
+                CoreKind::Efficiency,
+                CoreKind::Efficiency,
+                CoreKind::Efficiency,
+                CoreKind::Performance,
+            ]
+        );
+
+        // Homogeneous SMT desktop (2C / 4T) should stay Standard (perf=0, eff=0).
+        let smt = vec![
+            SysfsCpuEntry { pkg: 0, cluster: 0, core_id: 0, capacity: None, max_freq_khz: Some(5_650_000) },
+            SysfsCpuEntry { pkg: 0, cluster: 0, core_id: 1, capacity: None, max_freq_khz: Some(5_650_000) },
+            SysfsCpuEntry { pkg: 0, cluster: 0, core_id: 0, capacity: None, max_freq_khz: Some(5_650_000) },
+            SysfsCpuEntry { pkg: 0, cluster: 0, core_id: 1, capacity: None, max_freq_khz: Some(5_650_000) },
+        ];
+        let (phys2, perf2, eff2, kinds2) = classify_core_topology(&smt);
+        assert_eq!(phys2, 2);
+        assert_eq!(perf2, 0);
+        assert_eq!(eff2, 0);
+        assert!(kinds2.iter().all(|&k| k == CoreKind::Standard));
+    }
+
+    #[test]
+    fn short_disk_label_formats_apple_and_nvme_models() {
+        assert_eq!(short_disk_label("APPLE SSD AP0256Z ", "nvme0n1"), "Apple SSD");
+        assert_eq!(
+            short_disk_label("Samsung SSD 990 PRO 4TB", "nvme0n1"),
+            "Samsung 990 PRO"
+        );
+        assert_eq!(
+            short_disk_label("WD_BLACK SN850X 2000GB", "nvme0n1"),
+            "WD Black SN850X"
+        );
+        assert_eq!(short_disk_label("", "nvme0n1"), "nvme0n1");
     }
 }
