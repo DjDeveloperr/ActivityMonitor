@@ -9,6 +9,22 @@ use crate::sys::{format_rate, format_uptime};
 
 pub const SIDEBAR_W: f32 = 228.0;
 
+static APP_PULSE_ICON: Icon = Icon {
+    name: "am-app-pulse",
+    view: 24.0,
+    body: concat!(
+        r##"<line x1="2" y1="7" x2="22" y2="7" stroke="#2AD480" stroke-opacity="0.16" stroke-width="0.7"/>"##,
+        r##"<line x1="2" y1="12" x2="22" y2="12" stroke="#2AD480" stroke-opacity="0.16" stroke-width="0.7"/>"##,
+        r##"<line x1="2" y1="17" x2="22" y2="17" stroke="#2AD480" stroke-opacity="0.16" stroke-width="0.7"/>"##,
+        r##"<line x1="7" y1="2" x2="7" y2="22" stroke="#2AD480" stroke-opacity="0.16" stroke-width="0.7"/>"##,
+        r##"<line x1="12" y1="2" x2="12" y2="22" stroke="#2AD480" stroke-opacity="0.16" stroke-width="0.7"/>"##,
+        r##"<line x1="17" y1="2" x2="17" y2="22" stroke="#2AD480" stroke-opacity="0.16" stroke-width="0.7"/>"##,
+        r##"<path d="M 1.5 12.8 L 6.2 12.8 L 8.0 10.4 L 9.8 14.8 L 11.8 5.6 L 14.1 18.2 L 15.8 11.2 L 17.4 12.8 L 22.5 12.8" fill="none" stroke="#32D74B" stroke-opacity="0.45" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>"##,
+        r##"<path d="M 1.5 12.8 L 6.2 12.8 L 8.0 10.4 L 9.8 14.8 L 11.8 5.6 L 14.1 18.2 L 15.8 11.2 L 17.4 12.8 L 22.5 12.8" fill="none" stroke="#32D74B" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"##,
+        r##"<path d="M 1.5 12.8 L 6.2 12.8 L 8.0 10.4 L 9.8 14.8 L 11.8 5.6 L 14.1 18.2 L 15.8 11.2 L 17.4 12.8 L 22.5 12.8" fill="none" stroke="#96FFD3" stroke-width="0.75" stroke-linecap="round" stroke-linejoin="round"/>"##
+    ),
+};
+
 pub fn view(s: &ActivityApp, t: Theme) -> El {
     let snap = &s.snapshot;
     let hw = &s.hw;
@@ -22,12 +38,20 @@ pub fn view(s: &ActivityApp, t: Theme) -> El {
         .gap(9.0)
         .child(
             el().size(24.0, 24.0)
-                .radius(6.5)
+                .radius(6.0)
                 .continuous_corners()
                 .center()
-                .fill(t.green.alpha(if t.dark { 0.22 } else { 0.16 }))
-                .border(t.hair, t.green.alpha(0.35))
-                .child(ic(&icons::ACTIVITY, 13.5, t.green)),
+                .fill(Color::srgb(0x282B33))
+                .border(1.0, Color::srgb(0x4C505C))
+                .child(
+                    el().size(20.0, 20.0)
+                        .radius(4.5)
+                        .continuous_corners()
+                        .center()
+                        .fill(Color::srgb(0x0B1211))
+                        .border(0.75, Color::srgb(0x1F352E))
+                        .child(ic(&APP_PULSE_ICON, 18.0, Color::srgb(0x32D74B))),
+                ),
         )
         .child(label(
             "Activity Monitor",
